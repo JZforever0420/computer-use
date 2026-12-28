@@ -19,6 +19,7 @@ from .backends import create_backend
 from .brain import Brain, parse_action
 from .config import load_config
 from .perception import render_tree
+from .safety import SafetyPolicy
 
 mcp = FastMCP("computer-use")
 _config = load_config()
@@ -49,6 +50,10 @@ def _get_agent() -> Agent:
             output_dir=Path(_config.agent.output_dir),
             stop_file=Path(_config.agent.stop_file),
             use_visual_fallback=_config.agent.use_visual_fallback,
+            safety=SafetyPolicy(enabled=_config.safety.enabled),
+            # No confirmer: high-risk actions are rejected and reported in
+            # the run log; the calling agent asks the user, then re-issues
+            # via act(..., force=True).
         )
     return _agent
 
@@ -75,14 +80,28 @@ def run_task(task: str) -> str:
 
 
 @mcp.tool()
-def act(action_json: str) -> str:
+def act(action_json: str, force: bool = False) -> str:
     """Execute one action JSON against the current snapshot (no model call).
+
+    High-risk actions are blocked unless force=True; only set force after
+    the user has explicitly confirmed the action in the conversation.
 
     Examples: {"kind": "invoke_element", "element_id": "e12"},
               {"kind": "click", "x": 200, "y": 150}
     """
     action = parse_action(action_json)
-    _get_agent()._execute(action)
+    agent = _get_agent()
+    element_name = ""
+    if action.element_id:
+        for el in _get_backend().snapshot():
+            if el.id == action.element_id:
+                element_name = el.name
+                break
+    assessment = agent.safety.assess(action, element_name=element_name)
+    if assessment.level.value == "high" and not force:
+        return (f"BLOCKED by safety policy: {assessment.reason}. "
+                "Ask the user to confirm, then re-issue with force=True.")
+    agent._execute(action)
     return f"executed: {action.model_dump_json(exclude_none=True)}"
 
 

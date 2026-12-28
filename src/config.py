@@ -25,9 +25,14 @@ class AgentConfig(BaseModel):
     use_visual_fallback: bool = True
 
 
+class SafetyConfig(BaseModel):
+    enabled: bool = True  # high-risk actions require second confirmation
+
+
 class Config(BaseModel):
     llm: LLMConfig = Field(default_factory=LLMConfig)
     agent: AgentConfig = Field(default_factory=AgentConfig)
+    safety: SafetyConfig = Field(default_factory=SafetyConfig)
 
     def resolved_api_key(self) -> str:
         return self.llm.api_key or os.environ.get(self.llm.api_key_env, "")

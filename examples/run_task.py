@@ -18,6 +18,15 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from src.agent import Agent  # noqa: E402
 from src.brain import Brain  # noqa: E402
 from src.config import load_config  # noqa: E402
+from src.models import Action  # noqa: E402
+from src.safety import RiskAssessment, SafetyPolicy  # noqa: E402
+
+
+def _confirm(action: Action, assessment: RiskAssessment) -> bool:
+    print(f"\n[SAFETY] high-risk action blocked: {assessment.reason}")
+    print(f"  action: {action.model_dump_json(exclude_none=True)}")
+    answer = input("  Approve and execute? [y/N] ").strip().lower()
+    return answer in ("y", "yes")
 
 
 def main() -> None:
@@ -39,6 +48,8 @@ def main() -> None:
         output_dir=Path(cfg.agent.output_dir),
         stop_file=Path(cfg.agent.stop_file),
         use_visual_fallback=cfg.agent.use_visual_fallback,
+        safety=SafetyPolicy(enabled=cfg.safety.enabled),
+        confirmer=_confirm,
     )
     for record in agent.run(args.task):
         status = "ok" if record.ok else f"FAILED: {record.error}"

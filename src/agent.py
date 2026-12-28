@@ -1,14 +1,30 @@
-"""Agent: observe -> decide -> act loop with a stop file and step budget."""
+"""Agent: observe -> decide -> act loop with safety gating and audit log.
+
+High-risk actions (see safety.py) pause for a second confirmation via
+the injected ``confirmer`` callback; a refusal stops the run. Every step
+is appended to ``<output_dir>/audit.jsonl``.
+"""
 
 from __future__ import annotations
 
+import json
 import time
+from collections.abc import Callable
+from datetime import datetime, timezone
 from pathlib import Path
 
 from .backends import create_backend
 from .brain import Brain
 from .models import Action, StepRecord
 from .perception import render_tree
+from .safety import RiskAssessment, SafetyPolicy
+
+Confirmer = Callable[[Action, RiskAssessment], bool]
+
+
+def _deny_all(action: Action, assessment: RiskAssessment) -> bool:
+    """Default confirmer: never approve high-risk actions."""
+    return False
 
 
 class Agent:
@@ -21,6 +37,8 @@ class Agent:
         output_dir: Path = Path(".computer-use"),
         stop_file: Path | None = None,
         use_visual_fallback: bool = True,
+        safety: SafetyPolicy | None = None,
+        confirmer: Confirmer | None = None,
     ) -> None:
         self.brain = brain
         self.backend = backend or create_backend()
@@ -28,9 +46,25 @@ class Agent:
         self.output_dir = output_dir
         self.stop_file = stop_file
         self.use_visual_fallback = use_visual_fallback
+        self.safety = safety or SafetyPolicy()
+        self.confirmer = confirmer or _deny_all
 
     def _stopped(self) -> bool:
         return self.stop_file is not None and self.stop_file.exists()
+
+    def _audit(self, record: StepRecord, risk: RiskAssessment | None = None) -> None:
+        entry = {
+            "ts": datetime.now(timezone.utc).isoformat(),
+            "step": record.step,
+            "source": record.observation_source,
+            "action": record.action.model_dump(exclude_none=True),
+            "risk": risk.level.value if risk else "safe",
+            "risk_reason": risk.reason if risk else "",
+            "ok": record.ok,
+            "error": record.error,
+        }
+        with open(self.output_dir / "audit.jsonl", "a", encoding="utf-8") as fh:
+            fh.write(json.dumps(entry, ensure_ascii=False) + "\n")
 
     def _execute(self, action: Action) -> None:
         b = self.backend
@@ -65,11 +99,12 @@ class Agent:
         history: list[str] = []
         for step in range(1, self.max_steps + 1):
             if self._stopped():
-                records.append(
-                    StepRecord(step=step, observation_source="stopped",
-                               element_count=0, action=Action(kind="done", result="stopped by user"),
-                               ok=False, error="stop file present")
-                )
+                record = StepRecord(step=step, observation_source="stopped",
+                                    element_count=0,
+                                    action=Action(kind="done", result="stopped by user"),
+                                    ok=False, error="stop file present")
+                records.append(record)
+                self._audit(record)
                 break
             observation = self.backend.observe()
             if observation.source == "visual" and self.use_visual_fallback:
@@ -86,34 +121,46 @@ class Agent:
             try:
                 action = self.brain.decide(task=task, screen=screen, history=history)
             except Exception as exc:
-                records.append(
-                    StepRecord(step=step, observation_source=observation.source,
-                               element_count=len(observation.elements), action=Action(kind="wait"),
-                               ok=False, error=f"brain error: {exc}")
-                )
+                record = StepRecord(step=step, observation_source=observation.source,
+                                    element_count=len(observation.elements),
+                                    action=Action(kind="wait"),
+                                    ok=False, error=f"brain error: {exc}")
+                records.append(record)
+                self._audit(record)
                 break
             if action.kind == "done":
-                records.append(
-                    StepRecord(step=step, observation_source=observation.source,
-                               element_count=len(observation.elements), action=action, ok=True)
-                )
+                record = StepRecord(step=step, observation_source=observation.source,
+                                    element_count=len(observation.elements),
+                                    action=action, ok=True)
+                records.append(record)
+                self._audit(record)
+                break
+            element_name = ""
+            if action.element_id:
+                for el in observation.elements:
+                    if el.id == action.element_id:
+                        element_name = el.name
+                        break
+            assessment = self.safety.assess(action, element_name=element_name)
+            if assessment.level.value == "high" and not self.confirmer(action, assessment):
+                record = StepRecord(step=step, observation_source=observation.source,
+                                    element_count=len(observation.elements), action=action,
+                                    ok=False, error=f"blocked by safety policy: {assessment.reason}")
+                records.append(record)
+                self._audit(record, assessment)
                 break
             try:
                 self._execute(action)
                 ok, error = True, None
             except Exception as exc:
                 ok, error = False, str(exc)
-            records.append(
-                StepRecord(step=step, observation_source=observation.source,
-                           element_count=len(observation.elements), action=action,
-                           ok=ok, error=error)
-            )
+            record = StepRecord(step=step, observation_source=observation.source,
+                                element_count=len(observation.elements), action=action,
+                                ok=ok, error=error)
+            records.append(record)
+            self._audit(record, assessment)
             history.append(
                 f"step {step}: {action.model_dump_json(exclude_none=True)}"
                 + (f" -> FAILED: {error}" if error else "")
             )
-            if not ok:
-                # One retry with fresh observation is enough; persistent
-                # failures usually mean a stale element id.
-                pass
         return records

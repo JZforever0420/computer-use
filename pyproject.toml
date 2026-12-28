@@ -11,7 +11,7 @@ dependencies = [
     "httpx>=0.27",
     "pydantic>=2.10",
     "python-dotenv>=1.0",
-    "mcp>=1.9",
+    "mcp>=1.9,<2",  # v2 renamed FastMCP -> MCPServer; stay on the v1 API
     "Pillow>=10.0",
     "numpy>=1.24",
     # Windows: UIA tree + coordinate fallback

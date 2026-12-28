@@ -35,6 +35,11 @@ Rules:
 - Prefer invoke_element / set_value over coordinates.
 - One action per reply. After each action you will see a fresh screen.
 - If the task is complete, reply with done.
+- Self-check before irreversible actions (delete, send, pay, overwrite,
+  sign out, format): re-observe first and make sure the target element
+  and its name match the task exactly. If unsure, reply with wait
+  instead of acting. Never type passwords, API keys or payment details
+  unless the task explicitly provides them.
 """
 
 
