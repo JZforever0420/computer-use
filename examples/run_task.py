@@ -1,0 +1,50 @@
+"""Run a desktop task from the CLI.
+
+Usage:
+  python -m examples.run_task "open Notepad and type hello" [--config config.json]
+
+Requires a configured LLM endpoint (see config.example.json). Stop a run
+any time by creating the stop file (default .computer-use/STOP).
+"""
+
+from __future__ import annotations
+
+import argparse
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+from src.agent import Agent  # noqa: E402
+from src.brain import Brain  # noqa: E402
+from src.config import load_config  # noqa: E402
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("task", help="natural-language desktop task")
+    parser.add_argument("--config", default=None)
+    args = parser.parse_args()
+
+    cfg = load_config(args.config)
+    brain = Brain(
+        base_url=cfg.llm.base_url,
+        api_key=cfg.resolved_api_key(),
+        model=cfg.llm.model,
+        temperature=cfg.llm.temperature,
+    )
+    agent = Agent(
+        brain=brain,
+        max_steps=cfg.agent.max_steps,
+        output_dir=Path(cfg.agent.output_dir),
+        stop_file=Path(cfg.agent.stop_file),
+        use_visual_fallback=cfg.agent.use_visual_fallback,
+    )
+    for record in agent.run(args.task):
+        status = "ok" if record.ok else f"FAILED: {record.error}"
+        print(f"step {record.step} [{record.observation_source}] "
+              f"{record.action.model_dump_json(exclude_none=True)} -> {status}")
+
+
+if __name__ == "__main__":
+    main()

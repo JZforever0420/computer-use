@@ -1,0 +1,16 @@
+{
+  "llm": {
+    "provider": "ollama",
+    "base_url": "http://localhost:11434",
+    "api_key": "",
+    "api_key_env": "COMPUTER_USE_API_KEY",
+    "model": "qwen3-vl",
+    "temperature": 0.0
+  },
+  "agent": {
+    "max_steps": 50,
+    "output_dir": ".computer-use",
+    "stop_file": ".computer-use/STOP",
+    "use_visual_fallback": true
+  }
+}
