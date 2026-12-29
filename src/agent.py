@@ -8,6 +8,7 @@ is appended to ``<output_dir>/audit.jsonl``.
 from __future__ import annotations
 
 import json
+import threading
 import time
 from collections.abc import Callable
 from datetime import datetime, timezone
@@ -39,6 +40,8 @@ class Agent:
         use_visual_fallback: bool = True,
         safety: SafetyPolicy | None = None,
         confirmer: Confirmer | None = None,
+        overlay=None,
+        stop_event: threading.Event | None = None,
     ) -> None:
         self.brain = brain
         self.backend = backend or create_backend()
@@ -48,9 +51,13 @@ class Agent:
         self.use_visual_fallback = use_visual_fallback
         self.safety = safety or SafetyPolicy()
         self.confirmer = confirmer or _deny_all
+        self.overlay = overlay
+        self.stop_event = stop_event or threading.Event()
 
     def _stopped(self) -> bool:
-        return self.stop_file is not None and self.stop_file.exists()
+        return self.stop_event.is_set() or (
+            self.stop_file is not None and self.stop_file.exists()
+        )
 
     def _audit(self, record: StepRecord, risk: RiskAssessment | None = None) -> None:
         entry = {
@@ -136,10 +143,12 @@ class Agent:
                 self._audit(record)
                 break
             element_name = ""
+            element_bounds = (0, 0, 0, 0)
             if action.element_id:
                 for el in observation.elements:
                     if el.id == action.element_id:
                         element_name = el.name
+                        element_bounds = el.bounds
                         break
             assessment = self.safety.assess(action, element_name=element_name)
             if assessment.level.value == "high" and not self.confirmer(action, assessment):
@@ -149,6 +158,17 @@ class Agent:
                 records.append(record)
                 self._audit(record, assessment)
                 break
+            if self.overlay is not None:
+                if action.kind == "invoke_element" and element_bounds != (0, 0, 0, 0):
+                    self.overlay.highlight(element_bounds, element_name)
+                    time.sleep(0.3)  # let the user see the target before it acts
+                elif action.kind == "click" and action.x is not None and action.y is not None:
+                    self.overlay.ripple(action.x, action.y)
+                self.overlay.banner(
+                    f"computer-use step {step}: {action.kind}"
+                    + (f" {element_name}" if element_name else "")
+                    + "  |  Esc to stop"
+                )
             try:
                 self._execute(action)
                 ok, error = True, None

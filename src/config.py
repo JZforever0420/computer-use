@@ -29,10 +29,16 @@ class SafetyConfig(BaseModel):
     enabled: bool = True  # high-risk actions require second confirmation
 
 
+class IndicatorConfig(BaseModel):
+    overlay: bool = True  # show highlight / ripple / banner while acting
+    hotkey: str = "esc"  # global stop hotkey
+
+
 class Config(BaseModel):
     llm: LLMConfig = Field(default_factory=LLMConfig)
     agent: AgentConfig = Field(default_factory=AgentConfig)
     safety: SafetyConfig = Field(default_factory=SafetyConfig)
+    indicator: IndicatorConfig = Field(default_factory=IndicatorConfig)
 
     def resolved_api_key(self) -> str:
         return self.llm.api_key or os.environ.get(self.llm.api_key_env, "")

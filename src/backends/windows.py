@@ -55,6 +55,8 @@ class WindowsBackend(PerceptionBackend, ExecutionBackend):
                     return
                 ctype = control.ControlTypeName
                 name = (control.Name or "").strip()
+                if name == "computer-use-overlay":
+                    return  # our own indicator layer; never perceive it
                 keep = ctype in _INTERACTIVE or (ctype in _CONTAINERS and name)
                 if keep:
                     rect = control.BoundingRectangle

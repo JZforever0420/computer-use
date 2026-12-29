@@ -12,6 +12,7 @@ dependencies = [
     "pydantic>=2.10",
     "python-dotenv>=1.0",
     "mcp>=1.9,<2",  # v2 renamed FastMCP -> MCPServer; stay on the v1 API
+    "pynput>=1.7.6",  # global stop hotkey
     "Pillow>=10.0",
     "numpy>=1.24",
     # Windows: UIA tree + coordinate fallback
