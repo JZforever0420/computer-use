@@ -93,9 +93,46 @@ class WindowsBackend(PerceptionBackend, ExecutionBackend):
         return elements
 
     def screenshot(self, path: Path) -> Path:
+        """Capture the foreground window via PrintWindow (multi-monitor safe).
+
+        Falls back to a full-screen pyautogui capture when the foreground
+        window cannot be captured (e.g. no window focused).
+        """
         path.parent.mkdir(parents=True, exist_ok=True)
-        pyautogui.screenshot(str(path))
-        return path
+        try:
+            from ctypes import wintypes
+
+            import numpy as np
+            from PIL import Image
+
+            user32 = ctypes.windll.user32
+            gdi32 = ctypes.windll.gdi32
+            hwnd = self._auto.GetForegroundControl().NativeWindowHandle
+            rect = wintypes.RECT()
+            user32.GetWindowRect(hwnd, ctypes.byref(rect))
+            w, h = rect.right - rect.left, rect.bottom - rect.top
+            hdc = user32.GetDC(hwnd)
+            mem = gdi32.CreateCompatibleDC(hdc)
+            bmp = gdi32.CreateCompatibleBitmap(hdc, w, h)
+            gdi32.SelectObject(mem, bmp)
+            if not user32.PrintWindow(hwnd, mem, 2):  # PW_RENDERFULLCONTENT
+                raise RuntimeError("PrintWindow failed")
+            class _BIH(ctypes.Structure):
+                _fields_ = [("biSize", wintypes.DWORD), ("biWidth", wintypes.LONG),
+                            ("biHeight", wintypes.LONG), ("biPlanes", wintypes.WORD),
+                            ("biBitCount", wintypes.WORD), ("biCompression", wintypes.DWORD),
+                            ("biSizeImage", wintypes.DWORD), ("biXPelsPerMeter", wintypes.LONG),
+                            ("biYPelsPerMeter", wintypes.LONG), ("biClrUsed", wintypes.DWORD),
+                            ("biClrImportant", wintypes.DWORD)]
+            bmi = _BIH(40, w, -h, 1, 32, 0, 0, 0, 0, 0, 0)
+            buf = ctypes.create_string_buffer(w * h * 4)
+            gdi32.GetDIBits(mem, bmp, 0, h, buf, ctypes.byref(bmi), 0)
+            img = np.frombuffer(buf, dtype=np.uint8).reshape(h, w, 4)[:, :, :3][:, :, ::-1]
+            Image.fromarray(img).save(path)
+            return path
+        except Exception:
+            pyautogui.screenshot(str(path))
+            return path
 
     # ---- execution --------------------------------------------------
 

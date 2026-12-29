@@ -34,6 +34,88 @@ class VisualLocator(abc.ABC):
         """Find the center of ``query`` (text or description) in the image."""
 
 
+class OcrLocator(VisualLocator):
+    """Text-based locating via local OCR (RapidOCR, CPU).
+
+    Best for text targets (button labels, menu items, chat titles) that
+    the accessibility tree cannot see. Returns the center of the best
+    fuzzy match above ``min_score``.
+    """
+
+    def __init__(self, *, min_score: float = 0.5, min_confidence: float = 0.5) -> None:
+        self._engine = None
+        self._min_score = min_score
+        self._min_confidence = min_confidence
+
+    def _get_engine(self):
+        if self._engine is None:
+            from rapidocr_onnxruntime import RapidOCR
+
+            self._engine = RapidOCR()
+        return self._engine
+
+    def locate(self, screenshot: Path, query: str) -> tuple[int, int] | None:
+        from rapidfuzz import fuzz
+
+        result, _ = self._get_engine()(str(screenshot))
+        best: tuple[float, tuple[int, int]] | None = None
+        for box, text, confidence in result or []:
+            if confidence < self._min_confidence:
+                continue
+            score = fuzz.partial_ratio(query.lower(), text.lower())
+            if score >= self._min_score * 100:
+                xs = [p[0] for p in box]
+                ys = [p[1] for p in box]
+                center = (int(sum(xs) / len(xs)), int(sum(ys) / len(ys)))
+                if best is None or score > best[0]:
+                    best = (score, center)
+        return best[1] if best else None
+
+
+class TemplateLocator(VisualLocator):
+    """Icon locating via OpenCV template matching.
+
+    ``query`` is a path to a template image (e.g. a captured button icon).
+    Returns the center of the best match above ``threshold``.
+    """
+
+    def __init__(self, *, threshold: float = 0.85) -> None:
+        self._threshold = threshold
+
+    def locate(self, screenshot: Path, query: str) -> tuple[int, int] | None:
+        import cv2
+
+        template = cv2.imread(query, cv2.IMREAD_GRAYSCALE)
+        image = cv2.imread(str(screenshot), cv2.IMREAD_GRAYSCALE)
+        if template is None or image is None:
+            return None
+        result = cv2.matchTemplate(image, template, cv2.TM_CCOEFF_NORMED)
+        _, max_val, _, max_loc = cv2.minMaxLoc(result)
+        if max_val < self._threshold:
+            return None
+        return (max_loc[0] + template.shape[1] // 2,
+                max_loc[1] + template.shape[0] // 2)
+
+
+class VisualLocatorChain(VisualLocator):
+    """Try locators cheapest-first; return the first hit."""
+
+    def __init__(self, locators: list[VisualLocator]) -> None:
+        self._locators = locators
+
+    def locate(self, screenshot: Path, query: str) -> tuple[int, int] | None:
+        for locator in self._locators:
+            hit = locator.locate(screenshot, query)
+            if hit is not None:
+                return hit
+        return None
+
+
+def default_chain() -> VisualLocatorChain:
+    """OCR first (text targets dominate), templates for icon-only targets."""
+    return VisualLocatorChain([OcrLocator(), TemplateLocator()])
+
+
 class ScreenshotDiffer:
     """Pixel-level change detection between two screenshots."""
 
