@@ -90,17 +90,17 @@ class WindowsOverlay(_QueueOverlay):
             # Rounded, softly glowing pill. Tk's -transparentcolor only
             # supports a single opaque key color, so true per-pixel alpha
             # is unavailable; a lighter halo layer fakes the glassy edge.
-            pad, height = 22, 56
-            width = max(360, 15 * len(text) + pad * 2 + 30)
+            pad, height = 26, 72
+            width = max(420, 20 * len(text) + pad * 2 + 34)
             cx = screen_w // 2
             x0, x1 = cx - width // 2, cx + width // 2
             _pill(x0 - 6, top - 6, x1 + 6, top + height + 6, "#3a3a3a")
             _pill(x0, top, x1, top + height, "#262626")
-            canvas.create_oval(x0 + 16, top + height // 2 - 7,
-                               x0 + 30, top + height // 2 + 7,
+            canvas.create_oval(x0 + 20, top + height // 2 - 9,
+                               x0 + 38, top + height // 2 + 9,
                                fill=_ACCENT, outline="", tags="anim")
-            canvas.create_text(cx + 12, top + height // 2, text=text, fill="#ffffff",
-                               font=("Segoe UI", 16, "bold"), anchor="center",
+            canvas.create_text(cx + 14, top + height // 2, text=text, fill="#ffffff",
+                               font=("Segoe UI", 22, "bold"), anchor="center",
                                tags="anim")
 
         def render(now: int) -> None:
@@ -126,7 +126,7 @@ class WindowsOverlay(_QueueOverlay):
             if anim["banner"]:
                 text, start = anim["banner"]
                 progress = min(1.0, (now - start) / 200)
-                draw_banner(text, int(-56 + 68 * progress))
+                draw_banner(text, int(-72 + 84 * progress))
 
         def poll():
             try:
