@@ -40,6 +40,11 @@ class Overlay(abc.ABC):
     def banner(self, text: str) -> None:
         """Show a status banner at the top of the screen."""
 
+    @abc.abstractmethod
+    def cursor(self, x: int, y: int) -> None:
+        """Move the persistent indicator cursor to (x, y). Stays visible
+        until the next cursor call; makes it obvious the agent is driving."""
+
 
 def create_overlay() -> Overlay:
     if sys.platform == "win32":
@@ -77,6 +82,9 @@ class _QueueOverlay(Overlay):
 
     def banner(self, text):
         self._queue.put(("banner", text))
+
+    def cursor(self, x, y):
+        self._queue.put(("cursor", x, y))
 
     @abc.abstractmethod
     def _run(self) -> None: ...

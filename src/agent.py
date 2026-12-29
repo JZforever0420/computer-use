@@ -163,9 +163,12 @@ class Agent:
                 break
             if self.overlay is not None:
                 if action.kind == "invoke_element" and element_bounds != (0, 0, 0, 0):
+                    self.overlay.cursor(element_bounds[0] + element_bounds[2] // 2,
+                                        element_bounds[1] + element_bounds[3] // 2)
                     self.overlay.highlight(element_bounds, element_name)
                     time.sleep(0.3)  # let the user see the target before it acts
                 elif action.kind == "click" and action.x is not None and action.y is not None:
+                    self.overlay.cursor(action.x, action.y)
                     self.overlay.ripple(action.x, action.y)
                 self.overlay.banner(
                     f"computer-use step {step}: {action.kind}"

@@ -49,29 +49,55 @@ class WindowsOverlay(_QueueOverlay):
 
         def draw_highlight(bounds, label):
             x, y, w, h = bounds
-            rect = canvas.create_rectangle(x - 3, y - 3, x + w + 3, y + h + 3,
-                                           outline=_ACCENT, width=3)
+            # Thick frame + corner brackets: readable at a glance.
+            canvas.create_rectangle(x - 4, y - 4, x + w + 4, y + h + 4,
+                                    outline=_ACCENT, width=4, tags="highlight")
+            arm = 18
+            for cx, cy, dx, dy in ((x - 4, y - 4, 1, 1), (x + w + 4, y - 4, -1, 1),
+                                   (x - 4, y + h + 4, 1, -1), (x + w + 4, y + h + 4, -1, -1)):
+                canvas.create_line(cx, cy, cx + dx * arm, cy, fill=_ACCENT, width=6,
+                                   tags="highlight")
+                canvas.create_line(cx, cy, cx, cy + dy * arm, fill=_ACCENT, width=6,
+                                   tags="highlight")
             if label:
-                canvas.create_text(x, max(y - 12, 12), text=label, fill=_ACCENT,
-                                   font=("Segoe UI", 12, "bold"), anchor="sw")
-            state["items"].append((rect, _now() + 2500))
+                tx, ty = x, max(y - 26, 14)
+                tw = max(60, 9 * len(label) + 16)
+                canvas.create_rectangle(tx - 8, ty - 16, tx + tw - 8, ty + 4,
+                                        fill=_BANNER_BG, outline="", tags="highlight")
+                canvas.create_text(tx, ty - 6, text=label, fill="#ffffff",
+                                   font=("Segoe UI", 12, "bold"), anchor="sw",
+                                   tags="highlight")
+            state["items"].append(("highlight", _now() + 2500))
 
         def draw_ripple(x, y):
-            ring = canvas.create_oval(x - 6, y - 6, x + 6, y + 6,
-                                      outline=_ACCENT, width=3)
+            ring = canvas.create_oval(x - 10, y - 10, x + 10, y + 10,
+                                      outline=_ACCENT, width=4)
             state["items"].append((ring, _now() + 500, (x, y)))
+
+        def draw_cursor(x, y):
+            canvas.delete("cursor")
+            # Large arrow + ring: unmistakable that the agent is driving.
+            pts = [x, y, x + 8, y + 30, x + 14, y + 22, x + 20, y + 34,
+                   x + 24, y + 32, x + 18, y + 20, x + 28, y + 20]
+            canvas.create_polygon(pts, fill="#ffffff", outline=_ACCENT,
+                                  width=3, tags="cursor")
+            canvas.create_oval(x - 22, y - 22, x + 22, y + 22,
+                               outline=_ACCENT, width=3, tags="cursor")
 
         def draw_banner(text):
             canvas.delete("banner")
-            # Dark pill centered at the top, text on top.
-            pad, height = 18, 40
-            width = max(320, 14 * len(text) + pad * 2)
+            # Dark pill centered at the top, with a status dot.
+            pad, height = 22, 56
+            width = max(360, 15 * len(text) + pad * 2 + 30)
             cx = screen_w // 2
             x0, x1 = cx - width // 2, cx + width // 2
-            canvas.create_rectangle(x0, 10, x1, 10 + height, fill=_BANNER_BG,
+            canvas.create_rectangle(x0, 12, x1, 12 + height, fill=_BANNER_BG,
                                     outline="", tags="banner")
-            canvas.create_text(cx, 10 + height // 2, text=text, fill="#ffffff",
-                               font=("Segoe UI", 13, "bold"), anchor="center",
+            canvas.create_oval(x0 + 16, 12 + height // 2 - 7,
+                               x0 + 30, 12 + height // 2 + 7,
+                               fill=_ACCENT, outline="", tags="banner")
+            canvas.create_text(cx + 12, 12 + height // 2, text=text, fill="#ffffff",
+                               font=("Segoe UI", 16, "bold"), anchor="center",
                                tags="banner")
 
         def poll():
@@ -87,13 +113,18 @@ class WindowsOverlay(_QueueOverlay):
                         draw_ripple(cmd[1], cmd[2])
                     elif cmd[0] == "banner":
                         draw_banner(cmd[1])
+                    elif cmd[0] == "cursor":
+                        draw_cursor(cmd[1], cmd[2])
             except queue.Empty:
                 pass
-            # expire transient items
+            # expire transient items (highlight is tag-based, ripples by id)
             now = _now()
             for item in list(state["items"]):
                 if item[1] <= now:
-                    canvas.delete(item[0])
+                    if item[0] == "highlight":
+                        canvas.delete("highlight")
+                    else:
+                        canvas.delete(item[0])
                     state["items"].remove(item)
             root.after(50, poll)
 

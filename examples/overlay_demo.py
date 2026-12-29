@@ -43,6 +43,8 @@ def main() -> None:
         elements[0] if elements else None,
     )
     if target:
+        overlay.cursor(target.bounds[0] + target.bounds[2] // 2,
+                       target.bounds[1] + target.bounds[3] // 2)
         overlay.highlight(target.bounds, target.name or target.role)
         overlay.banner(f"computer-use demo: {len(elements)} elements | Esc to stop")
         print(f"highlighting {target.id} {target.role} {target.name!r} @ {target.bounds}")

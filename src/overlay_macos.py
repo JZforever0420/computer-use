@@ -62,6 +62,8 @@ class MacOSOverlay(_QueueOverlay):
                 view.draw_ripple(cmd[1], cmd[2])
             elif cmd[0] == "banner":
                 view.draw_banner(cmd[1])
+            elif cmd[0] == "cursor":
+                view.draw_cursor(cmd[1], cmd[2])
             view.setNeedsDisplay_(True)
             NSRunLoop.currentRunLoop().runUntilDate_(NSDate.dateWithTimeIntervalSinceNow_(0.05))
 
@@ -77,6 +79,7 @@ class _DrawView:
         from AppKit import NSView
         self = NSView.initWithFrame_(self, frame)
         self._items = []  # (kind, payload, expire)
+        self._cursor = None
         return self
 
     def draw_highlight(self, bounds, label=""):
@@ -87,6 +90,9 @@ class _DrawView:
 
     def draw_banner(self, text):
         self._items.append(("banner", text, time.monotonic() + 3.0))
+
+    def draw_cursor(self, x, y):
+        self._cursor = (x, y)  # persistent; drawn on every drawRect_
 
     def drawRect_(self, rect):
         from AppKit import NSColor, NSFont
@@ -112,3 +118,8 @@ class _DrawView:
                 NSColor.blackColor().set()
                 NSBezierPath.fillRect_(((0, self.frame().size.height - 52),
                                         (self.frame().size.width, 52)))
+        if getattr(self, "_cursor", None):
+            x, y = self._cursor
+            fy = self.frame().size.height - y
+            NSColor.systemGreenColor().set()
+            NSBezierPath.strokeRect_(((x - 16, fy - 16), (32, 32)))
