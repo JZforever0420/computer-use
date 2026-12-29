@@ -1,9 +1,13 @@
-"""Windows overlay: borderless, click-through, always-on-top tkinter layer.
+"""Windows overlay: borderless, always-on-top tkinter layer over the
+whole virtual screen (all monitors).
 
-Uses -transparentcolor for pseudo-transparency and sets WS_EX_TRANSPARENT
-via ctypes so clicks pass through to the app underneath. The GUI loop
-polls a command queue; highlight boxes fade after ~1.2s, ripples expand
-and fade over ~0.5s.
+Uses -transparentcolor for pseudo-transparency. The GUI loop polls a
+command queue; highlight boxes breathe for ~2.5s, ripples expand and
+fade over ~0.5s, and the indicator cursor tracks the REAL system
+cursor (polled via GetCursorPos) with a fading movement trail, so the
+true mouse position is always visible. ``cursor(x, y)`` commands draw a
+pulsing target ring at the intended destination, making intent vs.
+reality obvious.
 """
 
 from __future__ import annotations
@@ -16,22 +20,33 @@ from .overlay import OVERLAY_TITLE, _QueueOverlay
 
 _KEY = "#010101"  # near-black transparency key (invisible when working)
 _ACCENT = "#10a37f"  # OpenAI brand green, used for highlight / ripple
+_CURSOR = "#FFD400"  # vivid yellow: the real-cursor marker
 _BANNER_BG = "#1f1f1f"  # ChatGPT-style dark pill
+
+
+def _virtual_screen() -> tuple[int, int, int, int]:
+    """(left, top, width, height) of the virtual screen in physical px.
+
+    Importing pyautogui first sets process DPI awareness, so
+    GetSystemMetrics returns physical (not virtualized) values.
+    """
+    import pyautogui  # noqa: F401
+
+    u = ctypes.windll.user32
+    return (u.GetSystemMetrics(76), u.GetSystemMetrics(77),
+            u.GetSystemMetrics(78), u.GetSystemMetrics(79))
 
 
 class WindowsOverlay(_QueueOverlay):
     def _run(self) -> None:
+        import win32api
+
+        vl, vt, screen_w, screen_h = _virtual_screen()
         root = tk.Tk()
         root.title(OVERLAY_TITLE)
         root.overrideredirect(True)
         root.configure(bg=_KEY)
-        # Physical primary-monitor size (same as the verified minimal test).
-        # GetSystemMetrics / winfo_screenwidth return DPI-scaled values in
-        # this DPI-unaware process and produced a broken window size.
-        import pyautogui
-
-        screen_w, screen_h = pyautogui.size()
-        root.geometry(f"{screen_w}x{screen_h}+0+0")
+        root.geometry(f"{screen_w}x{screen_h}+{vl}+{vt}")
         canvas = tk.Canvas(root, bg=_KEY, highlightthickness=0)
         canvas.pack(fill="both", expand=True)
         # Map the window first, then apply transparency / topmost: setting
@@ -45,7 +60,8 @@ class WindowsOverlay(_QueueOverlay):
         # bookkeeping and kills -transparentcolor (verified). The overlay
         # only lives while the agent runs; Esc stops it instantly.
 
-        anim: dict = {"highlight": None, "ripples": [], "cursor": None, "banner": None}
+        anim: dict = {"highlight": None, "ripples": [], "target": None,
+                      "banner": None, "trail": []}
 
         def draw_highlight(bounds, label, bright: bool):
             x, y, w, h = bounds
@@ -68,13 +84,40 @@ class WindowsOverlay(_QueueOverlay):
                                    font=("Segoe UI", 12, "bold"), anchor="sw",
                                    tags="anim")
 
-        def draw_cursor(x, y):
-            pts = [x, y, x + 8, y + 30, x + 14, y + 22, x + 20, y + 34,
-                   x + 24, y + 32, x + 18, y + 20, x + 28, y + 20]
-            canvas.create_polygon(pts, fill="#ffffff", outline=_ACCENT,
+        def draw_real_cursor(x, y, now: int):
+            # Fading movement trail: older points shrink and dim.
+            anim["trail"].append((x, y, now))
+            anim["trail"] = [p for p in anim["trail"] if now - p[2] < 450]
+            for i, (px, py, pt) in enumerate(anim["trail"][:-1]):
+                age = now - pt
+                r = max(2, 9 - age // 60)
+                color = _CURSOR if i % 2 == 0 else "#FF8C00"
+                canvas.create_oval(px - r, py - r, px + r, py + r,
+                                   fill=color, outline="", tags="anim")
+            # Bright arrow + ring + crosshair ticks at the true position.
+            pts = [x, y, x + 12, y + 45, x + 21, y + 33, x + 30, y + 50,
+                   x + 36, y + 47, x + 26, y + 30, x + 42, y + 30]
+            canvas.create_polygon(pts, fill=_CURSOR, outline="#000000",
                                   width=3, tags="anim")
-            canvas.create_oval(x - 22, y - 22, x + 22, y + 22,
-                               outline=_ACCENT, width=3, tags="anim")
+            canvas.create_oval(x - 32, y - 32, x + 32, y + 32,
+                               outline=_CURSOR, width=3, tags="anim")
+            for dx, dy in ((0, -1), (0, 1), (-1, 0), (1, 0)):
+                canvas.create_line(x + dx * 38, y + dy * 38,
+                                   x + dx * 48, y + dy * 48,
+                                   fill=_CURSOR, width=3, tags="anim")
+
+        def draw_target(x, y, now: int):
+            r = 26 + 6 * ((now // 200) % 2)
+            canvas.create_oval(x - r, y - r, x + r, y + r,
+                               outline="#FF6B00", width=4, tags="anim")
+            canvas.create_line(x - r - 10, y, x - r + 4, y,
+                               fill="#FF6B00", width=4, tags="anim")
+            canvas.create_line(x + r - 4, y, x + r + 10, y,
+                               fill="#FF6B00", width=4, tags="anim")
+            canvas.create_line(x, y - r - 10, x, y - r + 4,
+                               fill="#FF6B00", width=4, tags="anim")
+            canvas.create_line(x, y + r - 4, x, y + r + 10,
+                               fill="#FF6B00", width=4, tags="anim")
 
         def _pill(x0, y0, x1, y1, fill, tags="anim"):
             """Rounded capsule: rect + two end ellipses."""
@@ -115,14 +158,14 @@ class WindowsOverlay(_QueueOverlay):
                 radius = 8 + 36 * (now - start) / 500
                 canvas.create_oval(x - radius, y - radius, x + radius, y + radius,
                                    outline=_ACCENT, width=3, tags="anim")
-            if anim["cursor"]:
-                cx, cy, tx, ty = anim["cursor"]
-                cx += (tx - cx) * 0.3
-                cy += (ty - cy) * 0.3
-                if abs(tx - cx) < 1 and abs(ty - cy) < 1:
-                    cx, cy = tx, ty
-                anim["cursor"] = (cx, cy, tx, ty)
-                draw_cursor(int(cx), int(cy))
+            if anim["target"]:
+                draw_target(anim["target"][0] - vl, anim["target"][1] - vt, now)
+            try:
+                mx, my = win32api.GetCursorPos()
+            except Exception:
+                mx = my = None
+            if mx is not None:
+                draw_real_cursor(mx - vl, my - vt, now)
             if anim["banner"]:
                 text, start = anim["banner"]
                 progress = min(1.0, (now - start) / 200)
@@ -142,8 +185,7 @@ class WindowsOverlay(_QueueOverlay):
                     elif cmd[0] == "banner":
                         anim["banner"] = (cmd[1], _now())
                     elif cmd[0] == "cursor":
-                        cur = anim["cursor"]
-                        anim["cursor"] = (cur[0], cur[1], cmd[1], cmd[2]) if cur else (cmd[1], cmd[2], cmd[1], cmd[2])
+                        anim["target"] = (cmd[1], cmd[2])
             except queue.Empty:
                 pass
             render(_now())
