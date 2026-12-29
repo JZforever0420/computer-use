@@ -12,6 +12,11 @@ import threading
 from collections.abc import Callable
 
 
+def parse_combo(spec: str) -> tuple[str, ...]:
+    """Parse a hotkey spec like "esc" or "ctrl+shift+2" into a combo tuple."""
+    return tuple(part.strip().lower() for part in spec.split("+") if part.strip())
+
+
 class HotkeyStop:
     def __init__(self, *, combo: tuple[str, ...] = ("esc",),
                  on_stop: Callable[[], None]) -> None:

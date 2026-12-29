@@ -20,7 +20,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from src.agent import Agent  # noqa: E402
 from src.brain import Brain  # noqa: E402
 from src.config import load_config  # noqa: E402
-from src.hotkey import HotkeyStop  # noqa: E402
+from src.hotkey import HotkeyStop, parse_combo  # noqa: E402
 from src.models import Action  # noqa: E402
 from src.overlay import create_overlay  # noqa: E402
 from src.safety import RiskAssessment, SafetyPolicy  # noqa: E402
@@ -51,7 +51,8 @@ def main() -> None:
     if cfg.indicator.overlay:
         overlay = create_overlay()
         overlay.start()
-        hotkey = HotkeyStop(on_stop=stop_event.set)
+        hotkey = HotkeyStop(combo=parse_combo(cfg.indicator.hotkey),
+                            on_stop=stop_event.set)
         hotkey.start()
     try:
         agent = Agent(

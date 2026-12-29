@@ -42,6 +42,7 @@ class Agent:
         confirmer: Confirmer | None = None,
         overlay=None,
         stop_event: threading.Event | None = None,
+        ocr=None,  # OcrLocator; used when the accessibility tree is empty
     ) -> None:
         self.brain = brain
         self.backend = backend or create_backend()
@@ -53,6 +54,7 @@ class Agent:
         self.confirmer = confirmer or _deny_all
         self.overlay = overlay
         self.stop_event = stop_event or threading.Event()
+        self.ocr = ocr
 
     def _stop_reason(self) -> str | None:
         if self.stop_event.is_set():
@@ -121,11 +123,25 @@ class Agent:
                 shot = self.output_dir / f"step-{step}.png"
                 self.backend.screenshot(shot)
                 observation.screenshot_path = str(shot)
-                screen = (
-                    f"(accessibility tree empty; screenshot saved to {shot})\n"
-                    "No elements available. Use coordinate actions (click / type / key) "
-                    "based on the screenshot, or wait and retry."
-                )
+                if self.ocr is not None:
+                    # Local OCR first: the model picks among text candidates
+                    # instead of guessing coordinates from raw pixels.
+                    texts = self.ocr.recognize(shot)
+                    listing = "\n".join(
+                        f'"{t["text"]}" @ {t["center"]}' for t in texts
+                    ) or "(no text recognized)"
+                    screen = (
+                        f"(accessibility tree empty; OCR text from screenshot "
+                        f"{shot}):\n{listing}\n\n"
+                        "Click the center coordinates of the matching text, "
+                        "or use type/key actions."
+                    )
+                else:
+                    screen = (
+                        f"(accessibility tree empty; screenshot saved to {shot})\n"
+                        "No elements available. Use coordinate actions (click / type / key) "
+                        "based on the screenshot, or wait and retry."
+                    )
             else:
                 screen = render_tree(observation.elements)
             try:

@@ -19,7 +19,7 @@ from .agent import Agent
 from .backends import create_backend
 from .brain import Brain, parse_action
 from .config import load_config
-from .hotkey import HotkeyStop
+from .hotkey import HotkeyStop, parse_combo
 from .overlay import create_overlay
 from .perception import render_tree
 from .safety import SafetyPolicy
@@ -45,7 +45,8 @@ def _get_indicator():
     if _config.indicator.overlay and _overlay is None:
         _overlay = create_overlay()
         _overlay.start()
-        _hotkey = HotkeyStop(on_stop=_stop_event.set)
+        _hotkey = HotkeyStop(combo=parse_combo(_config.indicator.hotkey),
+                             on_stop=_stop_event.set)
         _hotkey.start()
     return _overlay
 

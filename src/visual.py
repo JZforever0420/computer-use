@@ -39,13 +39,18 @@ class OcrLocator(VisualLocator):
 
     Best for text targets (button labels, menu items, chat titles) that
     the accessibility tree cannot see. Returns the center of the best
-    fuzzy match above ``min_score``.
+    fuzzy match above ``min_score``. Images are downscaled to
+    ``max_width`` before inference (detection cost dominates, and small
+    text survives at 1280px wide); coordinates are scaled back.
     """
 
-    def __init__(self, *, min_score: float = 0.5, min_confidence: float = 0.5) -> None:
+    def __init__(self, *, min_score: float = 0.5, min_confidence: float = 0.5,
+                 max_width: int = 1280) -> None:
         self._engine = None
         self._min_score = min_score
         self._min_confidence = min_confidence
+        self._max_width = max_width
+        self._cache: tuple[tuple[int, int], list] | None = None  # (mtime_ns, size) -> result
 
     def _get_engine(self):
         if self._engine is None:
@@ -54,21 +59,51 @@ class OcrLocator(VisualLocator):
             self._engine = RapidOCR()
         return self._engine
 
-    def locate(self, screenshot: Path, query: str) -> tuple[int, int] | None:
-        from rapidfuzz import fuzz
+    def warmup(self) -> None:
+        """Load the model once so the first real call is not slow."""
+        self._get_engine()
 
-        result, _ = self._get_engine()(str(screenshot))
-        best: tuple[float, tuple[int, int]] | None = None
+    def recognize(self, screenshot: Path) -> list[dict]:
+        """All recognized texts with centers, in original image coordinates."""
+        stat = screenshot.stat()
+        key = (stat.st_mtime_ns, stat.st_size)
+        if self._cache and self._cache[0] == key:
+            return self._cache[1]
+        from PIL import Image
+
+        img = Image.open(screenshot)
+        scale = 1.0
+        if img.width > self._max_width:
+            scale = self._max_width / img.width
+            img = img.resize((self._max_width, int(img.height * scale)))
+        tmp = screenshot.with_suffix(".ocr.png")
+        img.save(tmp)
+        try:
+            result, _ = self._get_engine()(str(tmp))
+        finally:
+            tmp.unlink(missing_ok=True)
+        texts = []
         for box, text, confidence in result or []:
             if confidence < self._min_confidence:
                 continue
-            score = fuzz.partial_ratio(query.lower(), text.lower())
-            if score >= self._min_score * 100:
-                xs = [p[0] for p in box]
-                ys = [p[1] for p in box]
-                center = (int(sum(xs) / len(xs)), int(sum(ys) / len(ys)))
-                if best is None or score > best[0]:
-                    best = (score, center)
+            xs = [p[0] for p in box]
+            ys = [p[1] for p in box]
+            texts.append({
+                "text": text,
+                "confidence": confidence,
+                "center": (int(sum(xs) / len(xs) / scale), int(sum(ys) / len(ys) / scale)),
+            })
+        self._cache = (key, texts)
+        return texts
+
+    def locate(self, screenshot: Path, query: str) -> tuple[int, int] | None:
+        from rapidfuzz import fuzz
+
+        best: tuple[float, tuple[int, int]] | None = None
+        for item in self.recognize(screenshot):
+            score = fuzz.partial_ratio(query.lower(), item["text"].lower())
+            if score >= self._min_score * 100 and (best is None or score > best[0]):
+                best = (score, item["center"])
         return best[1] if best else None
 
 
