@@ -4,13 +4,15 @@ Usage:
   python -m examples.run_task "open Notepad and type hello" [--config config.json]
 
 Requires a configured LLM endpoint (see config.example.json). Stop a run
-any time by creating the stop file (default .computer-use/STOP).
+any time with Esc (global hotkey) or by creating the stop file
+(default .computer-use/STOP).
 """
 
 from __future__ import annotations
 
 import argparse
 import sys
+import threading
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
@@ -18,7 +20,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from src.agent import Agent  # noqa: E402
 from src.brain import Brain  # noqa: E402
 from src.config import load_config  # noqa: E402
+from src.hotkey import HotkeyStop  # noqa: E402
 from src.models import Action  # noqa: E402
+from src.overlay import create_overlay  # noqa: E402
 from src.safety import RiskAssessment, SafetyPolicy  # noqa: E402
 
 
@@ -42,19 +46,34 @@ def main() -> None:
         model=cfg.llm.model,
         temperature=cfg.llm.temperature,
     )
-    agent = Agent(
-        brain=brain,
-        max_steps=cfg.agent.max_steps,
-        output_dir=Path(cfg.agent.output_dir),
-        stop_file=Path(cfg.agent.stop_file),
-        use_visual_fallback=cfg.agent.use_visual_fallback,
-        safety=SafetyPolicy(enabled=cfg.safety.enabled),
-        confirmer=_confirm,
-    )
-    for record in agent.run(args.task):
-        status = "ok" if record.ok else f"FAILED: {record.error}"
-        print(f"step {record.step} [{record.observation_source}] "
-              f"{record.action.model_dump_json(exclude_none=True)} -> {status}")
+    stop_event = threading.Event()
+    overlay = hotkey = None
+    if cfg.indicator.overlay:
+        overlay = create_overlay()
+        overlay.start()
+        hotkey = HotkeyStop(on_stop=stop_event.set)
+        hotkey.start()
+    try:
+        agent = Agent(
+            brain=brain,
+            max_steps=cfg.agent.max_steps,
+            output_dir=Path(cfg.agent.output_dir),
+            stop_file=Path(cfg.agent.stop_file),
+            use_visual_fallback=cfg.agent.use_visual_fallback,
+            safety=SafetyPolicy(enabled=cfg.safety.enabled),
+            confirmer=_confirm,
+            overlay=overlay,
+            stop_event=stop_event,
+        )
+        for record in agent.run(args.task):
+            status = "ok" if record.ok else f"FAILED: {record.error}"
+            print(f"step {record.step} [{record.observation_source}] "
+                  f"{record.action.model_dump_json(exclude_none=True)} -> {status}")
+    finally:
+        if hotkey:
+            hotkey.stop()
+        if overlay:
+            overlay.stop()
 
 
 if __name__ == "__main__":

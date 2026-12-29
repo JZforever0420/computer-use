@@ -54,10 +54,12 @@ class Agent:
         self.overlay = overlay
         self.stop_event = stop_event or threading.Event()
 
-    def _stopped(self) -> bool:
-        return self.stop_event.is_set() or (
-            self.stop_file is not None and self.stop_file.exists()
-        )
+    def _stop_reason(self) -> str | None:
+        if self.stop_event.is_set():
+            return "stopped by Esc hotkey"
+        if self.stop_file is not None and self.stop_file.exists():
+            return "stop file present"
+        return None
 
     def _audit(self, record: StepRecord, risk: RiskAssessment | None = None) -> None:
         entry = {
@@ -105,11 +107,12 @@ class Agent:
         records: list[StepRecord] = []
         history: list[str] = []
         for step in range(1, self.max_steps + 1):
-            if self._stopped():
+            stop_reason = self._stop_reason()
+            if stop_reason:
                 record = StepRecord(step=step, observation_source="stopped",
                                     element_count=0,
-                                    action=Action(kind="done", result="stopped by user"),
-                                    ok=False, error="stop file present")
+                                    action=Action(kind="done", result=stop_reason),
+                                    ok=False, error=stop_reason)
                 records.append(record)
                 self._audit(record)
                 break
