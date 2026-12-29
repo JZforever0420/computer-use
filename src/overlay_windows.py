@@ -76,13 +76,26 @@ class WindowsOverlay(_QueueOverlay):
             canvas.create_oval(x - 22, y - 22, x + 22, y + 22,
                                outline=_ACCENT, width=3, tags="anim")
 
+        def _pill(x0, y0, x1, y1, fill, tags="anim"):
+            """Rounded capsule: rect + two end ellipses."""
+            r = (y1 - y0) // 2
+            canvas.create_rectangle(x0 + r, y0, x1 - r, y1, fill=fill,
+                                    outline="", tags=tags)
+            canvas.create_oval(x0, y0, x0 + 2 * r, y1, fill=fill,
+                               outline="", tags=tags)
+            canvas.create_oval(x1 - 2 * r, y0, x1, y1, fill=fill,
+                               outline="", tags=tags)
+
         def draw_banner(text, top: int):
+            # Rounded, softly glowing pill. Tk's -transparentcolor only
+            # supports a single opaque key color, so true per-pixel alpha
+            # is unavailable; a lighter halo layer fakes the glassy edge.
             pad, height = 22, 56
             width = max(360, 15 * len(text) + pad * 2 + 30)
             cx = screen_w // 2
             x0, x1 = cx - width // 2, cx + width // 2
-            canvas.create_rectangle(x0, top, x1, top + height, fill=_BANNER_BG,
-                                    outline="", tags="anim")
+            _pill(x0 - 6, top - 6, x1 + 6, top + height + 6, "#3a3a3a")
+            _pill(x0, top, x1, top + height, "#262626")
             canvas.create_oval(x0 + 16, top + height // 2 - 7,
                                x0 + 30, top + height // 2 + 7,
                                fill=_ACCENT, outline="", tags="anim")
