@@ -60,3 +60,58 @@ def render_tree(elements: list[Element], *, include_bounds: bool = True) -> str:
             parts.append("(focused)")
         lines.append(indent + " ".join(parts))
     return "\n".join(lines)
+
+
+def merge_button_labels(elements: list[Element]) -> list[Element]:
+    """Associate a button's visible caption with its actionable owner.
+
+    Some frameworks expose a localized name on the button and its glyph as
+    a second text node. Keep the native name untouched for runtime checks.
+    """
+    by_id = {e.id: e for e in elements}
+    retained = []
+    for el in elements:
+        parent = by_id.get(el.parent_id)
+        if (
+            el.role in ("TextControl", "AXStaticText")
+            and parent
+            and parent.role in ("ButtonControl", "AXButton", "SplitButtonControl")
+        ):
+            label = " ".join(el.name.split())
+            if (
+                label
+                and len(label) <= 60
+                and label != parent.name
+                and label not in parent.aliases
+                and not any("\ue000" <= c <= "\uf8ff" for c in label)
+            ):
+                parent.aliases.append(label)
+            continue
+        retained.append(el)
+    return retained
+
+
+def compact_tree(elements: list[Element], *, positions=False) -> str:
+    """Brief MCP output. Retain group structure and positions for duplicates."""
+    from collections import Counter
+
+    counts = Counter((el.role, el.name) for el in elements)
+    lines = []
+    for el in elements:
+        role = el.role.removesuffix("Control").removeprefix("AX")
+        # Always display one exact selector. Concatenating the accessible
+        # name with the visible glyph invents a label no control accepts.
+        label = el.name
+        if len(el.aliases)==1 and (el.aliases[0].isdecimal() or not label):
+            label = el.aliases[0]
+        parts = [el.id, role, label]
+        if el.value:
+            parts.append(f'value="{el.value}"')
+        if not el.enabled:
+            parts.append("(disabled)")
+        if el.focused:
+            parts.append("(focused)")
+        if (positions or counts[(el.role, el.name)] > 1) and min(el.bounds[2:]) > 0:
+            parts.append(f"@ {el.bounds}")
+        lines.append(" " * min(5, el.depth) + " ".join(parts).rstrip())
+    return "\n".join(lines)

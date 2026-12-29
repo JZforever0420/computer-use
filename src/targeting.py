@@ -1,0 +1,166 @@
+"""Closed-loop pointing. Only the final, verified landing may cause a click."""
+
+from __future__ import annotations
+
+from math import dist
+
+from .models import Action, Observation, Target
+from .pointer_guard import PointerGuard, pointer_identity
+from .visual import TemplateLocator
+
+
+def _norm(label):
+    return "".join(label.casefold().split())
+
+
+def target_at(action: Action, obs: Observation) -> Target | None:
+    if action.kind not in ("click", "move"):
+        return None
+    point = action.x, action.y
+    if action.element_id:
+        el = next((el for el in obs.elements if el.id == action.element_id), None)
+        if el is None or not el.enabled:
+            return None
+        return Target(source="control", label=el.name, element_id=el.id, center=point)
+    label = _norm(action.target or "")
+    for target in sorted(obs.targets, key=lambda t: dist(t.center, point)):
+        if dist(target.center, point) <= 6 and (not label or label == _norm(target.label)):
+            return target
+    # A text child may sit inside a button. Prefer the smallest actionable
+    # named control containing the point, not a window-sized document.
+    matches = []
+    for el in obs.elements:
+        x, y, w, h = el.bounds
+        if (
+            el.actions
+            and el.name
+            and el.role not in ("DocumentControl", "TextControl")
+            and x <= point[0] < x + w
+            and y <= point[1] < y + h
+            and (not label or _norm(el.name) == label)
+        ):
+            matches.append((w * h, el))
+    if matches:
+        el = min(matches, key=lambda pair: pair[0])[1]
+        return Target(source="control", label=el.name, center=point, element_id=el.id)
+    if label:
+        return Target(source="ocr", label=action.target, center=point)
+    return None
+
+
+def _visual_point(view, target):
+    if not view.enabled:
+        raise RuntimeError("Visual target verification is disabled")
+    cx, cy = target.center
+    # A stable local search area prevents a jump across the desktop to a
+    # second unrelated label. Respect any region supplied by the caller.
+    left, top, right, bottom = cx - 300, cy - 150, cx + 300, cy + 150
+    if target.region:
+        x, y, w, h = target.region
+        left, top = max(left, x), max(top, y)
+        right, bottom = min(right, x + w), min(bottom, y + h)
+    image, origin = view.backend.capture((left, top, right - left, bottom - top))
+    if target.source == "icon":
+        path = view._icon_path(target.label)
+        point = TemplateLocator().find(image, path) if path else None
+        if not point:
+            raise RuntimeError("Icon lost or ambiguous. Observe again.")
+        return point[0] + origin[0], point[1] + origin[1]
+    label = _norm(target.label)
+    hits = [h["center"] for h in view.ocr.search(image, origin, label) if _norm(h["text"]) == label]
+    if len(hits) != 1:
+        raise RuntimeError("Text target lost or ambiguous. Observe again.")
+    return hits[0]
+
+
+def point_and_verify(
+    view,
+    point,
+    target,
+    *,
+    click,
+    wait,
+    overlay=None,
+    gesture=None,
+    pointer_guard: PointerGuard | None = None,
+) -> str:
+    """Re-read the live target after hover. Never retry the actual click."""
+    backend = view.backend
+    seen = set()
+    anchor = pointer_guard.point if click and pointer_guard is not None else None
+
+    def verify_landing(landing, identity):
+        if identity != pointer_identity(backend, landing):
+            raise RuntimeError("Window, focus or hit target changed during verification. No click.")
+        wait(0)
+        if backend.position() != landing:
+            raise RuntimeError("Pointer moved during verification. Stopped without clicking.")
+
+    previous = None
+    for attempt in range(1, 4):
+        wait(0)  # recheck stop even when no overlay is configured
+        if point in seen:
+            raise RuntimeError("Pointer corrections oscillated. Observe again.")
+        seen.add(point)
+        if overlay and previous is not None:
+            overlay.banner("正在使用电脑  ·  校准")
+            overlay.cursor(*point)
+            wait(0.16)
+            verify_landing(*previous)
+        if hasattr(backend, "check_foreground"):
+            backend.check_foreground()
+        # A verified hover already here must not be re-created by moving
+        # the pointer back after the model has finished deliberating.
+        if point != anchor:
+            backend.move_to(*point)
+            wait(0.085)
+        identity = pointer_identity(backend, point)
+        if backend.position() != point:
+            raise RuntimeError("Pointer moved externally. Stopped without clicking.")
+        expected = point
+        if target:
+            expected = (
+                backend.control_point(target.element_id, point)
+                if target.source == "control"
+                else _visual_point(view, target)
+            )
+        correction = (
+            target
+            and expected != point
+            and (target.source == "control" or dist(expected, point) > 3)
+        )
+        wait(0)
+        if anchor == point:
+            pointer_guard.check(backend)
+        if not click and not correction and pointer_guard is not None:
+            # Pin our corrected destination, never the observed cursor.
+            pointer_guard.arm(backend, point)
+        verify_landing(point, identity)
+        if correction:
+            previous = point, identity
+            anchor = None
+            point = expected
+            continue
+        if click:
+            if gesture in ("right", "middle"):
+                backend.click_current(gesture)
+            else:
+                count = {"double": 2, "triple": 3}.get(gesture, 1)
+                for index in range(count):
+                    if index:
+                        wait(0.055)
+                        # The first click can legitimately focus its target.
+                        # Recheck visibility and the foreground on each press.
+                        if hasattr(backend, "check_foreground"):
+                            backend.check_foreground()
+                        if hasattr(backend, "check_points"):
+                            backend.check_points([point], "")
+                        wait(0)
+                        if backend.position() != point:
+                            raise RuntimeError("Partial gesture. Pointer moved. Do not replay.")
+                    backend.click_current()
+            if overlay:
+                overlay.ripple(*point)
+        method = target.source if target else "position only"
+        return f"{method} @ {point}, {attempt} attempt(s)"
+    raise RuntimeError("Target still moving after 3 attempts. No click. Observe again.")

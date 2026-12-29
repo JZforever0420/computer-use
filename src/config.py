@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
+from typing import Literal
 
 from pydantic import BaseModel, Field
 
@@ -23,10 +24,20 @@ class AgentConfig(BaseModel):
     output_dir: str = ".computer-use"
     stop_file: str = ".computer-use/STOP"
     use_visual_fallback: bool = True
+    vision: bool = True
+    display_capture: bool = True
+    ocr_engine: Literal["auto", "windows", "rapidocr"] = "auto"
+    ocr_max_width: int = Field(1600, ge=320, le=4096)
+    max_items: int = Field(40, ge=1, le=200)
+    templates_dir: str = ".computer-use/templates"
 
 
 class SafetyConfig(BaseModel):
     enabled: bool = True  # high-risk actions require second confirmation
+    apps: dict[str, Literal["deny", "read", "control", "ask", "drop"]] = Field(default_factory=dict)
+    drop_targets: dict[str, str] = Field(default_factory=dict)
+    idle_minutes: int = Field(default=120, ge=1, le=1440)
+    session_minutes: int = Field(default=1440, ge=1, le=1440)
 
 
 class IndicatorConfig(BaseModel):
@@ -46,11 +57,13 @@ class Config(BaseModel):
 
 def load_config(path: str | Path | None = None) -> Config:
     if path is None:
+        path = os.environ.get("COMPUTER_USE_CONFIG") or None
+    if path is None:
         for candidate in ("config.json", "config.example.json"):
             if Path(candidate).exists():
                 path = candidate
                 break
     if path is None:
         return Config()
-    with open(path, encoding="utf-8") as fh:
+    with open(path, encoding="utf-8-sig") as fh:
         return Config.model_validate(json.load(fh))

@@ -17,13 +17,16 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from src.agent import Agent  # noqa: E402
-from src.brain import Brain  # noqa: E402
-from src.config import load_config  # noqa: E402
-from src.hotkey import HotkeyStop, parse_combo  # noqa: E402
-from src.models import Action  # noqa: E402
-from src.overlay import create_overlay  # noqa: E402
-from src.safety import RiskAssessment, SafetyPolicy  # noqa: E402
+from src.agent import Agent
+from src.backends import create_backend
+from src.brain import Brain
+from src.config import load_config
+from src.edge import EdgeView
+from src.hotkey import HotkeyStop, parse_combo
+from src.models import Action
+from src.overlay import create_overlay
+from src.safety import RiskAssessment, SafetyPolicy
+from src.visual import OcrLocator
 
 
 def _confirm(action: Action, assessment: RiskAssessment) -> bool:
@@ -49,14 +52,23 @@ def main() -> None:
     stop_event = threading.Event()
     overlay = hotkey = None
     if cfg.indicator.overlay:
-        overlay = create_overlay()
+        overlay = create_overlay(cfg.indicator.hotkey)
         overlay.start()
-        hotkey = HotkeyStop(combo=parse_combo(cfg.indicator.hotkey),
-                            on_stop=stop_event.set)
+    if parse_combo(cfg.indicator.hotkey):
+        hotkey = HotkeyStop(combo=parse_combo(cfg.indicator.hotkey), on_stop=stop_event.set)
         hotkey.start()
     try:
+        backend = create_backend()
         agent = Agent(
             brain=brain,
+            backend=backend,
+            view=EdgeView(
+                backend,
+                enabled=cfg.agent.use_visual_fallback,
+                max_items=cfg.agent.max_items,
+                templates_dir=Path(cfg.agent.templates_dir),
+                ocr=OcrLocator(engine=cfg.agent.ocr_engine, max_width=cfg.agent.ocr_max_width),
+            ),
             max_steps=cfg.agent.max_steps,
             output_dir=Path(cfg.agent.output_dir),
             stop_file=Path(cfg.agent.stop_file),
@@ -68,8 +80,10 @@ def main() -> None:
         )
         for record in agent.run(args.task):
             status = "ok" if record.ok else f"FAILED: {record.error}"
-            print(f"step {record.step} [{record.observation_source}] "
-                  f"{record.action.model_dump_json(exclude_none=True)} -> {status}")
+            print(
+                f"step {record.step} [{record.observation_source}] "
+                f"{record.action.model_dump_json(exclude_none=True)} -> {status}"
+            )
     finally:
         if hotkey:
             hotkey.stop()

@@ -2,7 +2,7 @@
 
 A borderless, click-through, always-on-top transparent layer that draws
 the target highlight box, click ripples, and a status banner. It runs in
-its own thread (tkinter on Windows, NSWindow on macOS) and receives
+its own worker (Win32 layered windows on Windows, NSWindow on macOS) and receives
 draw commands through a queue, so the agent loop never blocks on the UI.
 
 The overlay window is titled ``computer-use-overlay`` and is filtered
@@ -42,30 +42,36 @@ class Overlay(abc.ABC):
 
     @abc.abstractmethod
     def cursor(self, x: int, y: int) -> None:
-        """Move the persistent indicator cursor to (x, y). Stays visible
-        until the next cursor call; makes it obvious the agent is driving."""
+        """Animate a spotlight to the target without moving the real mouse."""
+
+    def dismiss(self, delay: float = 0.0) -> None:
+        """Fade out after a brief hold. A new status cancels the fade."""
 
 
-def create_overlay() -> Overlay:
+def create_overlay(hotkey: str = "esc") -> Overlay:
+    label = "+".join(key.strip().capitalize() for key in hotkey.split("+"))
     if sys.platform == "win32":
         from .overlay_windows import WindowsOverlay
 
-        return WindowsOverlay()
+        return WindowsOverlay(label)
     if sys.platform == "darwin":
         from .overlay_macos import MacOSOverlay
 
-        return MacOSOverlay()
+        return MacOSOverlay(label)
     raise RuntimeError(f"overlay unsupported on {sys.platform}")
 
 
 class _QueueOverlay(Overlay):
-    """Base: GUI thread polls a command queue every 50ms."""
+    """The GUI worker owns all native windows and receives timed commands."""
 
-    def __init__(self) -> None:
+    def __init__(self, hotkey: str = "Esc") -> None:
+        self.hotkey = hotkey
         self._queue: queue.Queue[tuple] = queue.Queue()
         self._thread: threading.Thread | None = None
 
     def start(self) -> None:
+        if self._thread and self._thread.is_alive():
+            return
         self._thread = threading.Thread(target=self._run, daemon=True)
         self._thread.start()
 
@@ -85,6 +91,9 @@ class _QueueOverlay(Overlay):
 
     def cursor(self, x, y):
         self._queue.put(("cursor", x, y))
+
+    def dismiss(self, delay=0.0):
+        self._queue.put(("dismiss", delay))
 
     @abc.abstractmethod
     def _run(self) -> None: ...

@@ -1,125 +1,107 @@
-"""macOS overlay: borderless NSWindow, mouse-transparent, all spaces.
-
-Not yet verified on hardware. Draws the same highlight / ripple / banner
-indicators as the Windows overlay via a simple NSView subclass.
-"""
+"""Non-activating AppKit sprites. Cocoa runs on a child process's main thread."""
 
 from __future__ import annotations
 
-import threading
+import io
+import multiprocessing
+import queue
 import time
 
 from .overlay import OVERLAY_TITLE, _QueueOverlay
+from .overlay_art import Scene
 
 
 class MacOSOverlay(_QueueOverlay):
-    def _run(self) -> None:
-        from AppKit import (  # macOS-only; import lazily
-            NSApplication,
-            NSApplicationActivationPolicyAccessory,
-            NSBackingStoreBuffered,
-            NSColor,
-            NSFont,
-            NSMakeRect,
-            NSStatusWindowLevel,
-            NSWindow,
-            NSWindowCollectionBehaviorCanJoinAllSpaces,
-            NSWindowStyleMaskBorderless,
+    def start(self):
+        if self._thread and self._thread.is_alive():
+            return
+        context = multiprocessing.get_context("spawn")
+        self._queue = context.Queue()
+        self._thread = context.Process(target=_main, args=(self._queue, self.hotkey), daemon=True)
+        self._thread.start()
+
+    def _run(self):
+        _main(self._queue, self.hotkey)
+
+
+def _main(commands, hotkey):
+    import AppKit as cocoa
+    import objc
+    from Foundation import NSData, NSDate, NSRunLoop
+
+    app = cocoa.NSApplication.sharedApplication()
+    app.setActivationPolicy_(cocoa.NSApplicationActivationPolicyAccessory)
+    app.finishLaunching()
+    scene = Scene(hotkey)
+    windows = {}
+
+    def paint(layer, height):
+        rect = cocoa.NSMakeRect(
+            layer.left, height - layer.top - layer.image.height, *layer.image.size
         )
-        from Foundation import NSRunLoop, NSDate
+        if layer.name not in windows:
+            window = cocoa.NSWindow.alloc().initWithContentRect_styleMask_backing_defer_(
+                rect, cocoa.NSWindowStyleMaskBorderless, cocoa.NSBackingStoreBuffered, False
+            )
+            window.setTitle_(OVERLAY_TITLE)
+            window.setReleasedWhenClosed_(False)
+            window.setIgnoresMouseEvents_(True)
+            window.setOpaque_(False)
+            window.setHasShadow_(False)
+            window.setBackgroundColor_(cocoa.NSColor.clearColor())
+            window.setLevel_(cocoa.NSStatusWindowLevel)
+            window.setCollectionBehavior_(cocoa.NSWindowCollectionBehaviorCanJoinAllSpaces)
+            view = cocoa.NSImageView.alloc().initWithFrame_(window.contentView().bounds())
+            window.setContentView_(view)
+            windows[layer.name] = window, view, None
+        window, view, previous = windows[layer.name]
+        if previous is not layer.image:
+            buf = io.BytesIO()
+            layer.image.save(buf, format="PNG", compress_level=1)
+            data = buf.getvalue()
+            view.setImage_(
+                cocoa.NSImage.alloc().initWithData_(NSData.dataWithBytes_length_(data, len(data)))
+            )
+            windows[layer.name] = window, view, layer.image
+        window.setFrame_display_(rect, True)
+        window.setAlphaValue_(layer.opacity / 255)
+        if not previous:
+            window.orderFrontRegardless()
 
-        app = NSApplication.sharedApplication()
-        app.setActivationPolicy_(NSApplicationActivationPolicyAccessory)
-
-        window = NSWindow.alloc().initWithContentRect_styleMask_backing_defer_(
-            NSMakeRect(0, 0, 2560, 1440), NSWindowStyleMaskBorderless,
-            NSBackingStoreBuffered, False,
-        )
-        window.setTitle_(OVERLAY_TITLE)
-        window.setLevel_(NSStatusWindowLevel)
-        window.setIgnoresMouseEvents_(True)
-        window.setCollectionBehavior_(NSWindowCollectionBehaviorCanJoinAllSpaces)
-        window.setOpaque_(False)
-        window.setBackgroundColor_(NSColor.clearColor())
-        window.orderFrontRegardless()
-
-        view = _DrawView.alloc().initWithFrame_(window.contentView().frame())
-        window.setContentView_(view)
-        window.makeKeyAndOrderFront_(None)
-
+    try:
         while True:
-            try:
-                cmd = self._queue.get(timeout=0.05)
-            except Exception:
-                NSRunLoop.currentRunLoop().runUntilDate_(NSDate.dateWithTimeIntervalSinceNow_(0.05))
-                continue
-            if cmd[0] == "quit":
-                window.orderOut_(None)
-                break
-            if cmd[0] == "highlight":
-                view.draw_highlight(cmd[1], cmd[2])
-            elif cmd[0] == "ripple":
-                view.draw_ripple(cmd[1], cmd[2])
-            elif cmd[0] == "banner":
-                view.draw_banner(cmd[1])
-            elif cmd[0] == "cursor":
-                view.draw_cursor(cmd[1], cmd[2])
-            view.setNeedsDisplay_(True)
-            NSRunLoop.currentRunLoop().runUntilDate_(NSDate.dateWithTimeIntervalSinceNow_(0.05))
-
-
-class _DrawView:
-    """Minimal NSView drawing highlight boxes, ripples and a banner."""
-
-    def alloc(self):
-        from AppKit import NSView
-        return NSView.alloc()
-
-    def initWithFrame_(self, frame):
-        from AppKit import NSView
-        self = NSView.initWithFrame_(self, frame)
-        self._items = []  # (kind, payload, expire)
-        self._cursor = None
-        return self
-
-    def draw_highlight(self, bounds, label=""):
-        self._items.append(("highlight", (bounds, label), time.monotonic() + 1.2))
-
-    def draw_ripple(self, x, y):
-        self._items.append(("ripple", (x, y), time.monotonic() + 0.5))
-
-    def draw_banner(self, text):
-        self._items.append(("banner", text, time.monotonic() + 3.0))
-
-    def draw_cursor(self, x, y):
-        self._cursor = (x, y)  # persistent; drawn on every drawRect_
-
-    def drawRect_(self, rect):
-        from AppKit import NSColor, NSFont
-        now = time.monotonic()
-        self._items = [i for i in self._items if i[2] > now]
-        for kind, payload, _ in self._items:
-            if kind == "highlight":
-                (x, y, w, h), label = payload
-                NSColor.yellowColor().set()
-                # NS coordinates are bottom-up; flip y against view height.
-                fy = self.frame().size.height - y - h
-                NSBezierPath.strokeRect_(((x - 3, fy - 3), (w + 6, h + 6)))
-            elif kind == "ripple":
-                x, y = payload
-                fy = self.frame().size.height - y
-                NSColor.greenColor().set()
-                NSBezierPath.strokeRect_(((x - 8, fy - 8), (16, 16)))
-            elif kind == "banner":
-                NSColor.whiteColor().set()
-                NSFont.systemFontOfSize_(14).set()
-                NSBezierPath.fillRect_(((0, self.frame().size.height - 52),
-                                        (self.frame().size.width, 52)))
-                NSColor.blackColor().set()
-                NSBezierPath.fillRect_(((0, self.frame().size.height - 52),
-                                        (self.frame().size.width, 52)))
-        if getattr(self, "_cursor", None):
-            x, y = self._cursor
-            fy = self.frame().size.height - y
-            NSColor.systemGreenColor().set()
-            NSBezierPath.strokeRect_(((x - 16, fy - 16), (32, 32)))
+            with objc.autorelease_pool():
+                now = time.monotonic()
+                screens = cocoa.NSScreen.screens()
+                height = screens[0].frame().size.height
+                p = cocoa.NSEvent.mouseLocation()
+                mouse = round(p.x), round(height - p.y)
+                try:
+                    while True:
+                        cmd = commands.get_nowait()
+                        if cmd[0] == "quit":
+                            return
+                        scene.update(cmd, now, mouse)
+                except queue.Empty:
+                    pass
+                x, y = scene.target or mouse
+                screen = next(
+                    (s for s in screens if cocoa.NSMouseInRect((x, height - y), s.frame(), False)),
+                    screens[0],
+                )
+                f = screen.frame()
+                left = round(f.origin.x)
+                top = round(height - f.origin.y - f.size.height)
+                rect = left, top, left + round(f.size.width), top + round(f.size.height)
+                visible = set()
+                for layer in scene.layers(now, rect, 1.0, mouse):
+                    paint(layer, height)
+                    visible.add(layer.name)
+                for name in windows.keys() - visible:
+                    windows.pop(name)[0].close()
+                NSRunLoop.currentRunLoop().runUntilDate_(
+                    NSDate.dateWithTimeIntervalSinceNow_(1 / 60 if visible else 0.05)
+                )
+    finally:
+        for window, _, _ in windows.values():
+            window.close()

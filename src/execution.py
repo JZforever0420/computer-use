@@ -10,6 +10,10 @@ from __future__ import annotations
 import abc
 
 
+class PointerRequired(RuntimeError):
+    """A control has no native invoke pattern. Verify a pointer click instead."""
+
+
 class ExecutionBackend(abc.ABC):
     """Performs actions. Implementations are platform-specific."""
 

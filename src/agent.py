@@ -11,14 +11,17 @@ import json
 import threading
 import time
 from collections.abc import Callable
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 
 from .backends import create_backend
 from .brain import Brain
-from .models import Action, StepRecord
-from .perception import render_tree
+from .edge import EdgeView
+from .execution import PointerRequired
+from .models import Action, Observation, StepRecord, Target
+from .pointer_guard import PointerGuard, pointer_identity
 from .safety import RiskAssessment, SafetyPolicy
+from .targeting import point_and_verify, target_at
 
 Confirmer = Callable[[Action, RiskAssessment], bool]
 
@@ -32,7 +35,7 @@ class Agent:
     def __init__(
         self,
         *,
-        brain: Brain,
+        brain: Brain | None = None,
         backend=None,
         max_steps: int = 50,
         output_dir: Path = Path(".computer-use"),
@@ -42,7 +45,8 @@ class Agent:
         confirmer: Confirmer | None = None,
         overlay=None,
         stop_event: threading.Event | None = None,
-        ocr=None,  # OcrLocator; used when the accessibility tree is empty
+        ocr=None,
+        view: EdgeView | None = None,
     ) -> None:
         self.brain = brain
         self.backend = backend or create_backend()
@@ -54,43 +58,45 @@ class Agent:
         self.confirmer = confirmer or _deny_all
         self.overlay = overlay
         self.stop_event = stop_event or threading.Event()
-        self.ocr = ocr
+        self.view = view or EdgeView(self.backend, ocr=ocr, enabled=use_visual_fallback)
+        self.pointer_guard = PointerGuard(use_visual=self.view.enabled)
 
     def _stop_reason(self) -> str | None:
         if self.stop_event.is_set():
-            return "stopped by Esc hotkey"
+            return "stopped by hotkey"
         if self.stop_file is not None and self.stop_file.exists():
             return "stop file present"
         return None
 
     def _audit(self, record: StepRecord, risk: RiskAssessment | None = None) -> None:
+        self.output_dir.mkdir(parents=True, exist_ok=True)
         entry = {
-            "ts": datetime.now(timezone.utc).isoformat(),
+            "ts": datetime.now(UTC).isoformat(),
             "step": record.step,
             "source": record.observation_source,
-            "action": record.action.model_dump(exclude_none=True),
+            "action": record.action.model_dump(exclude_none=True, exclude={"text"}),
             "risk": risk.level.value if risk else "safe",
             "risk_reason": risk.reason if risk else "",
             "ok": record.ok,
             "error": record.error,
+            "feedback": record.feedback,
         }
         with open(self.output_dir / "audit.jsonl", "a", encoding="utf-8") as fh:
             fh.write(json.dumps(entry, ensure_ascii=False) + "\n")
 
-    def _execute(self, action: Action) -> None:
+    def _execute(self, action: Action) -> str | None:
         b = self.backend
-        if action.kind == "invoke_element":
-            assert action.element_id
-            b.invoke(action.element_id)
-        elif action.kind == "set_value":
+        if action.kind == "set_value":
             assert action.element_id and action.text is not None
-            b.set_value(action.element_id, action.text)
+            return b.set_value(action.element_id, action.text)
         elif action.kind == "click":
             assert action.x is not None and action.y is not None
             b.click(action.x, action.y)
         elif action.kind == "type":
             assert action.text is not None
-            b.type_text(action.text)
+            if action.element_id:
+                return b.type_text(action.text, element_id=action.element_id)
+            return b.type_text(action.text)
         elif action.kind == "key":
             assert action.keys
             b.press(action.keys)
@@ -98,111 +104,228 @@ class Agent:
             assert action.x is not None and action.y is not None
             b.scroll(action.x, action.y, action.amount)
         elif action.kind == "wait":
-            time.sleep(action.seconds)
+            self._wait(action.seconds)
         elif action.kind == "done":
             return
         else:  # pragma: no cover - pydantic Literal guards this
             raise ValueError(f"unknown action kind: {action.kind}")
 
+    def _wait(self, seconds: float) -> None:
+        if reason := self._stop_reason():
+            raise InterruptedError(reason)
+        end = time.monotonic() + seconds
+        while (remaining := end - time.monotonic()) > 0:
+            if self._stop_reason():
+                raise InterruptedError(self._stop_reason())
+            self.stop_event.wait(min(0.05, remaining))
+
+    def _indicate(self, action: Action, el) -> None:
+        if self.overlay is None:
+            return
+        label = {
+            "invoke_element": "点击",
+            "set_value": "填写",
+            "type": "输入",
+            "key": "按键",
+            "click": "点击",
+            "move": "定位",
+            "wait": "等待",
+            "scroll": "滚动",
+        }
+        self.overlay.banner(f"正在使用电脑  ·  {label[action.kind]}")
+        if el and el.bounds[2] > 0 and el.bounds[3] > 0:
+            x, y, w, h = el.bounds
+            self.overlay.cursor(x + w // 2, y + h // 2)
+            self.overlay.highlight(el.bounds, el.name)
+            self._wait(0.16)
+        elif action.kind in ("click", "move", "scroll"):
+            self.overlay.cursor(action.x, action.y)
+            self._wait(0.16)
+
+    def perform(
+        self,
+        action: Action,
+        obs: Observation,
+        *,
+        step: int = 1,
+        force: bool = False,
+        require_target: bool = False,
+        native_only: bool = False,
+    ) -> StepRecord:
+        """One gated action, shared by direct MCP calls and autonomous runs."""
+        record = StepRecord(
+            step=step,
+            observation_source=obs.source,
+            element_count=len(obs.elements),
+            action=action,
+            ok=False,
+        )
+        el = next((e for e in obs.elements if e.id == action.element_id), None)
+        target = target_at(action, obs)
+        name = target.label if target else (" ".join([el.name, *el.aliases]) if el else "")
+        assessment = self.safety.assess(action, element_name=name)
+        pending = (
+            action.kind not in ("wait", "done", "move") and self.pointer_guard.point is not None
+        )
+        try:
+            if action.kind == "move":
+                self.pointer_guard.clear()
+            if reason := self._stop_reason():
+                raise InterruptedError(reason)
+            if require_target and action.kind == "click" and target is None:
+                raise ValueError(
+                    "No observed target at the proposed point. No click. Observe again."
+                )
+            if action.kind in ("invoke_element", "set_value") and (not el or not el.enabled):
+                raise ValueError("Missing, stale or disabled element. Call observe again.")
+            if (
+                assessment.level.value == "high"
+                and not force
+                and not self.confirmer(action, assessment)
+            ):
+                raise PermissionError(f"blocked by safety policy: {assessment.reason}")
+            if action.kind != "done":
+                if action.kind != "wait" and hasattr(self.backend, "check_access"):
+                    permitted = (
+                        self.backend.drop_label() if hasattr(self.backend, "drop_label") else ""
+                    )
+                    if (
+                        permitted
+                        and action.kind == "click"
+                        and action.gesture in (None, "left")
+                        and target
+                        and target.label.strip() == permitted
+                    ):
+                        from .window_access import verified_label_point
+
+                        point = action.x, action.y
+                        identity = pointer_identity(self.backend, point)
+                        exact = verified_label_point(self, point, permitted)
+                        if identity != pointer_identity(self.backend, point):
+                            raise RuntimeError("Focus or click target changed during label lookup.")
+                        if exact != (action.x, action.y) and any(
+                            abs(x - y) > 5 for x, y in zip(exact, (action.x, action.y), strict=True)
+                        ):
+                            raise PermissionError(
+                                "Target moved. Inspect the navigation label again."
+                            )
+                    else:
+                        self.backend.check_access("control")
+                self._indicate(action, el)
+                if reason := self._stop_reason():
+                    raise InterruptedError(reason)
+                if action.kind != "wait" and hasattr(self.backend, "check_foreground"):
+                    self.backend.check_foreground()
+                # Permissions, the model and the overlay can all take time.
+                # Never move the cursor back to cover up a stale landing.
+                if pending:
+                    self.pointer_guard.check(self.backend)
+                    self._wait(0)
+                if action.kind in ("click", "move") and hasattr(self.backend, "move_to"):
+                    record.feedback = point_and_verify(
+                        self.view,
+                        (action.x, action.y),
+                        target,
+                        click=action.kind == "click",
+                        gesture=action.gesture,
+                        wait=self._wait,
+                        overlay=self.overlay,
+                        pointer_guard=self.pointer_guard,
+                    )
+                elif action.kind == "invoke_element":
+                    x, y, w, h = el.bounds
+                    center = (x + w // 2, y + h // 2)
+                    try:
+                        if action.gesture and action.gesture != "left":
+                            raise PointerRequired("Physical gesture requested")
+                        self.backend.invoke(el.id)
+                    except PointerRequired:
+                        if native_only:
+                            raise RuntimeError(
+                                "Batch halted. Native button action unavailable."
+                            ) from None
+                        if min(w, h) <= 0:
+                            raise RuntimeError("Control has no clickable bounds") from None
+                        if pending:
+                            self.pointer_guard.check(self.backend)
+                            self._wait(0)
+                        target = Target(
+                            source="control", label=el.name, element_id=el.id, center=center
+                        )
+                        record.feedback = point_and_verify(
+                            self.view,
+                            center,
+                            target,
+                            click=True,
+                            gesture=action.gesture,
+                            wait=self._wait,
+                            overlay=self.overlay,
+                            pointer_guard=self.pointer_guard,
+                        )
+                    else:
+                        if self.overlay and min(w, h) > 0:
+                            self.overlay.ripple(*center)
+                else:
+                    record.feedback = self._execute(action) or ""
+                if pending:
+                    self.pointer_guard.clear()
+            record.ok = True
+        except Exception as exc:  # noqa: BLE001 - backend errors must reach the audit log
+            if action.kind == "move":
+                self.pointer_guard.clear()
+            record.error = str(exc)
+        self._audit(record, assessment)
+        return record
+
     def run(self, task: str) -> list[StepRecord]:
-        self.output_dir.mkdir(parents=True, exist_ok=True)
+        if self.brain is None:
+            raise RuntimeError("Configure a decision model to use run_task")
         records: list[StepRecord] = []
         history: list[str] = []
-        for step in range(1, self.max_steps + 1):
-            stop_reason = self._stop_reason()
-            if stop_reason:
-                record = StepRecord(step=step, observation_source="stopped",
-                                    element_count=0,
-                                    action=Action(kind="done", result=stop_reason),
-                                    ok=False, error=stop_reason)
-                records.append(record)
-                self._audit(record)
-                break
-            observation = self.backend.observe()
-            if observation.source == "visual" and self.use_visual_fallback:
-                shot = self.output_dir / f"step-{step}.png"
-                self.backend.screenshot(shot)
-                observation.screenshot_path = str(shot)
-                if self.ocr is not None:
-                    # Local OCR first: the model picks among text candidates
-                    # instead of guessing coordinates from raw pixels.
-                    texts = self.ocr.recognize(shot)
-                    listing = "\n".join(
-                        f'"{t["text"]}" @ {t["center"]}' for t in texts
-                    ) or "(no text recognized)"
-                    screen = (
-                        f"(accessibility tree empty; OCR text from screenshot "
-                        f"{shot}):\n{listing}\n\n"
-                        "Click the center coordinates of the matching text, "
-                        "or use type/key actions."
+        try:
+            for step in range(1, self.max_steps + 1):
+                obs = Observation()
+                try:
+                    if reason := self._stop_reason():
+                        raise InterruptedError(reason)
+                    if self.overlay:
+                        self.overlay.banner("正在使用电脑  ·  观察")
+                    obs, screen = self.view.read()
+                    if reason := self._stop_reason():
+                        raise InterruptedError(reason)
+                    if self.overlay:
+                        self.overlay.banner("正在使用电脑  ·  思考")
+                    action = self.brain.decide(task=task, screen=screen, history=history)
+                except Exception as exc:  # noqa: BLE001 - log provider errors and halt the run
+                    reason = self._stop_reason()
+                    record = StepRecord(
+                        step=step,
+                        observation_source="stopped" if reason else obs.source,
+                        element_count=len(obs.elements),
+                        action=Action(kind="done", result=reason)
+                        if reason
+                        else Action(kind="wait"),
+                        ok=False,
+                        error=reason or f"observation or model error: {exc}",
                     )
-                else:
-                    screen = (
-                        f"(accessibility tree empty; screenshot saved to {shot})\n"
-                        "No elements available. Use coordinate actions (click / type / key) "
-                        "based on the screenshot, or wait and retry."
-                    )
-            else:
-                screen = render_tree(observation.elements)
-            try:
-                action = self.brain.decide(task=task, screen=screen, history=history)
-            except Exception as exc:
-                record = StepRecord(step=step, observation_source=observation.source,
-                                    element_count=len(observation.elements),
-                                    action=Action(kind="wait"),
-                                    ok=False, error=f"brain error: {exc}")
+                    records.append(record)
+                    self._audit(record)
+                    break
+                record = self.perform(action, obs, step=step, require_target=True)
                 records.append(record)
-                self._audit(record)
-                break
-            if action.kind == "done":
-                record = StepRecord(step=step, observation_source=observation.source,
-                                    element_count=len(observation.elements),
-                                    action=action, ok=True)
-                records.append(record)
-                self._audit(record)
-                break
-            element_name = ""
-            element_bounds = (0, 0, 0, 0)
-            if action.element_id:
-                for el in observation.elements:
-                    if el.id == action.element_id:
-                        element_name = el.name
-                        element_bounds = el.bounds
-                        break
-            assessment = self.safety.assess(action, element_name=element_name)
-            if assessment.level.value == "high" and not self.confirmer(action, assessment):
-                record = StepRecord(step=step, observation_source=observation.source,
-                                    element_count=len(observation.elements), action=action,
-                                    ok=False, error=f"blocked by safety policy: {assessment.reason}")
-                records.append(record)
-                self._audit(record, assessment)
-                break
-            if self.overlay is not None:
-                if action.kind == "invoke_element" and element_bounds != (0, 0, 0, 0):
-                    self.overlay.cursor(element_bounds[0] + element_bounds[2] // 2,
-                                        element_bounds[1] + element_bounds[3] // 2)
-                    self.overlay.highlight(element_bounds, element_name)
-                    time.sleep(0.3)  # let the user see the target before it acts
-                elif action.kind == "click" and action.x is not None and action.y is not None:
-                    self.overlay.cursor(action.x, action.y)
-                    self.overlay.ripple(action.x, action.y)
-                self.overlay.banner(
-                    f"computer-use step {step}: {action.kind}"
-                    + (f" {element_name}" if element_name else "")
-                    + "  |  Esc to stop"
+                if record.error and action.kind in ("move", "click", "invoke_element"):
+                    break
+                if (
+                    action.kind == "done"
+                    or self._stop_reason()
+                    or (record.error and record.error.startswith("blocked by safety policy"))
+                ):
+                    break
+                history.append(
+                    f"step {step}: {action.model_dump_json(exclude_none=True)}"
+                    + (f" -> FAILED: {record.error}" if record.error else "")
                 )
-            try:
-                self._execute(action)
-                ok, error = True, None
-            except Exception as exc:
-                ok, error = False, str(exc)
-            record = StepRecord(step=step, observation_source=observation.source,
-                                element_count=len(observation.elements), action=action,
-                                ok=ok, error=error)
-            records.append(record)
-            self._audit(record, assessment)
-            history.append(
-                f"step {step}: {action.model_dump_json(exclude_none=True)}"
-                + (f" -> FAILED: {error}" if error else "")
-            )
+        finally:
+            if self.overlay:
+                self.overlay.dismiss(0.35)
         return records

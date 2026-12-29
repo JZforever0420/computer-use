@@ -1,0 +1,413 @@
+"""Windows discovery, activation and visibility checks without reading document bodies."""
+
+from __future__ import annotations
+
+import ctypes
+import itertools
+import os
+import re
+import time
+import winreg
+from collections import Counter
+from dataclasses import dataclass
+from pathlib import Path
+
+import win32api
+import win32con
+import win32gui
+import win32process
+from comtypes import COMError
+
+from .overlay import OVERLAY_TITLE
+
+_UTILITIES = {
+    "calculator": ("calc.exe", "calculatorapp.exe", "calculator.exe"),
+    "notepad": ("notepad.exe",),
+    "charmap": ("charmap.exe",),
+    "paint": ("mspaint.exe",),
+}
+_ERRORS = (win32gui.error, OSError, COMError)
+
+
+@dataclass(frozen=True)
+class _Window:
+    hwnd: int
+    pid: int
+    thread: int
+    cls: str
+    title: str
+
+
+# Only the most recent list is addressable. Do not recycle IDs on refresh.
+_ids = itertools.count(1)
+_refs: dict[str, _Window] = {}
+
+
+def _cloaked(hwnd: int) -> bool:
+    value = ctypes.c_uint()
+    status = ctypes.windll.dwmapi.DwmGetWindowAttribute(
+        ctypes.c_void_p(hwnd), 14, ctypes.byref(value), ctypes.sizeof(value)
+    )
+    return status == 0 and bool(value.value)
+
+
+def foreground_diagnostic(hwnd: int) -> str:
+    """Return 'visible' only for a foreground window passing hit tests."""
+    try:
+        if not hwnd or not win32gui.IsWindowVisible(hwnd):
+            return "hidden"
+        if win32gui.IsIconic(hwnd):
+            return "minimized"
+        if win32gui.GetForegroundWindow() != hwnd:
+            return "background"
+        if _cloaked(hwnd):
+            return "cloaked"
+        left, top, right, bottom = win32gui.GetWindowRect(hwnd)
+        if right - left < 40 or bottom - top < 40:
+            return "too small"
+        for u, v in ((0.15, 0.12), (0.5, 0.12), (0.5, 0.5), (0.85, 0.88)):
+            pos = round(left + u * (right - left)), round(top + v * (bottom - top))
+            hit = win32gui.WindowFromPoint(pos)
+            if not hit or win32gui.GetAncestor(hit, win32con.GA_ROOT) != hwnd:
+                return "covered or off-screen"
+        return "visible" if win32gui.GetForegroundWindow() == hwnd else "focus changed"
+    except _ERRORS:
+        return "unavailable"
+
+
+def visible_target(hwnd: int) -> bool:
+    return foreground_diagnostic(hwnd) == "visible"
+
+
+def _describe(hwnd):
+    thread, pid = win32process.GetWindowThreadProcessId(hwnd)
+    return _Window(
+        hwnd, pid, thread, win32gui.GetClassName(hwnd), win32gui.GetWindowText(hwnd).strip()
+    )
+
+
+def _windows(*, hidden=False):
+    matches = []
+
+    def collect(hwnd, _):
+        try:
+            if not hidden and (not win32gui.IsWindowVisible(hwnd) or _cloaked(hwnd)):
+                return
+            if win32gui.GetWindowLong(hwnd, win32con.GWL_EXSTYLE) & win32con.WS_EX_TOOLWINDOW:
+                return
+            w = _describe(hwnd)
+            if (
+                w.title
+                and w.title != OVERLAY_TITLE
+                and w.cls not in {"Progman", "WorkerW", "Shell_TrayWnd"}
+            ):
+                matches.append(w)
+        except _ERRORS:
+            return  # closed during enumeration
+
+    win32gui.EnumWindows(collect, None)
+    return matches
+
+
+def list_windows(query: str = "") -> str:
+    """Filter before assigning short refs. Enumerating never activates a window."""
+    global _refs
+    from .matching import fold, rank, similar_labels
+
+    _refs = {}
+    needle = fold(query)
+    candidates = _windows()
+    windows = [w for w in candidates if rank(w.title, needle) < 2]
+    if needle and not windows:
+        suggestions = similar_labels(needle, (w.title for w in candidates))
+        if suggestions:
+            return "windows 0/0. Similar titles only, verify before searching again: " + " / ".join(
+                suggestions
+            )
+    windows.sort(key=lambda w: rank(w.title, needle))
+    counts = Counter(w.title.casefold() for w in windows)
+    refs = {}
+    lines = []
+    for w in windows[:40]:
+        ref = f"w{next(_ids)}"
+        state = foreground_diagnostic(w.hwnd)
+        if counts[w.title.casefold()] > 1 and state != "minimized":
+            try:
+                x, y, *_ = win32gui.GetWindowRect(w.hwnd)
+                state += f" at ({x},{y})"
+            except _ERRORS:
+                continue
+        refs[ref] = w
+        lines.append(f"{ref} [{state}] {' '.join(w.title.split())[:128]}")
+    _refs = refs
+    return f"windows {len(lines)}/{len(windows)}\n" + "\n".join(lines)
+
+
+def refreshed_ref(original: _Window) -> str:
+    """Publish a new reference only after the same window has changed its title."""
+    w = _describe(original.hwnd)
+    if (w.pid, w.thread, w.cls) != (original.pid, original.thread, original.cls):
+        raise RuntimeError("Window identity changed")
+    if not w.title or not win32gui.IsWindowVisible(w.hwnd) or _cloaked(w.hwnd):
+        raise RuntimeError("Window no longer visible")
+    for old, candidate in list(_refs.items()):
+        if candidate.hwnd == w.hwnd:
+            del _refs[old]
+    ref = f"w{next(_ids)}"
+    _refs[ref] = w
+    return ref
+
+
+def _same_title(a: str, b: str) -> bool:
+    # UI providers can insert invisible zero-width word breaks in application names.
+    def visible(text):
+        return text.replace("\u200b", "").replace("\ufeff", "").strip().casefold()
+
+    return bool(visible(a)) and visible(a) == visible(b)
+
+
+def _lookup(title: str) -> _Window:
+    key = title.strip().casefold()
+    if not key:
+        raise ValueError("Supply the exact window title or a current w-ref.")
+    if re.fullmatch(r"w[0-9]+", key):
+        w = _refs.get(key)
+        try:
+            if (
+                w
+                and _describe(w.hwnd) == w
+                and win32gui.IsWindowVisible(w.hwnd)
+                and not _cloaked(w.hwnd)
+            ):
+                return w
+        except _ERRORS:
+            pass
+        raise ValueError("Stale window ref. List windows again.")
+    matches = [w for w in _windows() if _same_title(w.title, key)]
+    if len(matches) != 1:
+        raise ValueError(f"Found {len(matches)} exact windows. List windows and choose one w-ref.")
+    return matches[0]
+
+
+def find_window(title: str) -> int:
+    """Get the HWND of one exact visible title or valid ref, without focusing it."""
+    return _lookup(title).hwnd
+
+
+def resolve_title(title: str) -> str:
+    """Resolve the title of the selected window; use activate's result after a localized launch."""
+    return _lookup(title).title
+
+
+def _paint_path():
+    # Prefer the packaged alias on newer Windows versions with no System32 stub.
+    try:
+        with winreg.OpenKey(
+            winreg.HKEY_LOCAL_MACHINE,
+            r"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\mspaint.exe",
+        ) as key:
+            candidate = Path(winreg.QueryValueEx(key, None)[0].strip('"'))
+            if (
+                candidate.is_absolute()
+                and not str(candidate).startswith("\\\\")
+                and candidate.name.lower() == "mspaint.exe"
+                and candidate.is_file()
+            ):
+                return candidate
+    except OSError:
+        pass
+    if os.environ.get("LOCALAPPDATA"):
+        alias = Path(os.environ["LOCALAPPDATA"]) / "Microsoft" / "WindowsApps" / "mspaint.exe"
+        if alias.exists():
+            return alias
+    return Path(win32api.GetSystemDirectory()) / "mspaint.exe"
+
+
+def _launch(app):
+    """Launch only fixed local utilities. Never run a path supplied by the caller."""
+    if app not in _UTILITIES:
+        raise ValueError("Unknown or existing-session-only application")
+    exe = (
+        _paint_path()
+        if app == "paint"
+        else Path(win32api.GetSystemDirectory()) / _UTILITIES[app][0]
+    )
+    rc = win32api.ShellExecute(0, "open", str(exe), None, str(exe.parent), win32con.SW_SHOWNORMAL)
+    if rc <= 32:
+        raise RuntimeError("The application could not be launched")
+
+
+def _process_name(pid):
+    try:
+        process = win32api.OpenProcess(win32con.PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+        try:
+            buf = ctypes.create_unicode_buffer(32768)
+            n = ctypes.c_ulong(len(buf))
+            if ctypes.windll.kernel32.QueryFullProcessImageNameW(
+                ctypes.c_void_p(int(process)), 0, buf, ctypes.byref(n)
+            ):
+                return Path(buf.value).name.casefold()
+        finally:
+            process.Close()
+    except _ERRORS:
+        pass
+    return ""
+
+
+def _utility_window(title, launch):
+    if launch not in _UTILITIES:
+        raise ValueError("Unknown or existing-session-only application")
+    current = _windows()
+    exact = [w for w in current if w.title.casefold() == title.casefold()]
+    owned = [w for w in current if _process_name(w.pid) in _UTILITIES[launch]]
+    if exact:
+        if len(exact) == 1 and exact[0] in owned:
+            return exact[0]
+        raise ValueError("Ambiguous title or mismatched executable. Select a w-ref.")
+    if owned:
+        if len(owned) == 1 and title.casefold() in {
+            launch,
+            Path(_UTILITIES[launch][0]).stem,
+            owned[0].title.rsplit(" - ", 1)[-1].casefold(),
+        }:
+            return owned[0]
+        raise ValueError("App already open. List windows and choose a w-ref.")
+    _launch(launch)
+    seen = {w.hwnd for w in current}
+    previous = None
+    for _ in range(32):
+        time.sleep(0.2)
+        created = [
+            w
+            for w in _windows()
+            if w.hwnd not in seen and _process_name(w.pid) in _UTILITIES[launch]
+        ]
+        # Localized titles and foreground activation often lag process start.
+        # Require a stable unique window from the requested utility executable.
+        if len(created) == 1 and previous == created[0]:
+            return previous
+        previous = created[0] if len(created) == 1 else None
+    raise ValueError("No unique new utility window. List windows before retrying.")
+
+
+def _tray_entry(auto, label, root):
+    """Only exact notification-area icons, never pinned app launchers."""
+    entries = []
+    for ctrl, _ in auto.WalkControl(root, maxDepth=10):
+        if ctrl.ControlTypeName != "ButtonControl" or ctrl.IsOffscreen:
+            continue
+        if (ctrl.Name or "").strip().casefold() != label:
+            continue
+        if ctrl.ClassName in {"SystemTray.NotifyIconView", "SystemTray.IconView", "TrayButton"}:
+            entries.append(ctrl)
+    if len(entries) == 1:
+        invoke = entries[0].GetPattern(auto.PatternId.InvokePattern)
+        if invoke:
+            invoke.Invoke(waitTime=0.4)
+            return True
+    return False
+
+
+def _restore_from_tray(auto, label, hwnd):
+    taskbar = win32gui.FindWindow("Shell_TrayWnd", None)
+    if not taskbar:
+        return
+    root = auto.ControlFromHandle(taskbar)
+    if _tray_entry(auto, label, root):
+        return
+    chevrons = [
+        c
+        for c, _ in auto.WalkControl(root, maxDepth=10)
+        if c.ClassName == "SystemTray.ChevronIconView" and not c.IsOffscreen
+    ]
+    if len(chevrons) != 1 or visible_target(hwnd):
+        return
+    invoke = chevrons[0].GetPattern(auto.PatternId.InvokePattern)
+    if not invoke:
+        return
+    invoke.Invoke(waitTime=0.3)
+    for cls in ("TopLevelWindowForOverflowXamlIsland", "NotifyIconOverflowWindow"):
+        panel = win32gui.FindWindow(cls, None)
+        if panel and win32gui.IsWindowVisible(panel):
+            if not _tray_entry(auto, label, auto.ControlFromHandle(panel)):
+                invoke.Invoke(waitTime=0.1)
+            return
+
+
+def _focus(w):
+    hwnd = w.hwnd
+    if _describe(hwnd) != w:
+        raise ValueError("Window changed. List windows again.")
+    if visible_target(hwnd):
+        return
+    input_stamp = win32api.GetLastInputInfo()
+    if win32gui.IsWindowVisible(hwnd):
+        if win32gui.IsIconic(hwnd):
+            win32gui.ShowWindow(hwnd, win32con.SW_RESTORE)
+        try:
+            win32gui.SetForegroundWindow(hwnd)
+        except win32gui.error:
+            pass
+        time.sleep(0.2)
+    if visible_target(hwnd) or win32api.GetLastInputInfo() != input_stamp:
+        return
+    import uiautomation as auto
+
+    if win32gui.IsWindowVisible(hwnd) and win32gui.GetForegroundWindow() != hwnd:
+        control = auto.ControlFromHandle(hwnd)
+        if control is not None:
+            control.SetFocus()
+        time.sleep(0.2)
+    if not visible_target(hwnd) and win32api.GetLastInputInfo() == input_stamp:
+        _restore_from_tray(auto, w.title.casefold(), hwnd)
+
+
+def focus_for_image(backend, title, guard):
+    """One explicit switch to an existing visible or minimized window, without launching."""
+    w = _lookup(title)
+    backend.check_access("image", w.hwnd)
+    guard()
+    _focus(w)
+    guard()
+    if not visible_target(w.hwnd) or _describe(w.hwnd) != w:
+        raise RuntimeError("Could not confirm requested foreground window. No image captured.")
+    backend.bind_current(w.title)
+    if backend.binding != (w.hwnd, w.pid) or _describe(w.hwnd) != w:
+        backend.release_binding()
+        raise RuntimeError("Window changed during focus. No image captured.")
+    return w.title
+
+
+def activate(title: str, launch=None):
+    key = title.strip().casefold()
+    if not key:
+        raise ValueError("Supply the exact application window title or w-ref")
+    try:
+        if re.fullmatch(r"w[0-9]+", key):
+            w = _lookup(title)
+        elif launch:
+            w = _utility_window(title.strip(), launch)
+        else:
+            matches = [w for w in _windows() if _same_title(w.title, key)]
+            if not matches:
+                # A tray app may have a hidden top-level window. Never launch it.
+                matches = [
+                    w
+                    for w in _windows(hidden=True)
+                    if w.title.casefold() == key and not _cloaked(w.hwnd)
+                ]
+            if len(matches) != 1:
+                raise ValueError(
+                    f"Found {len(matches)} exact windows. List windows and choose a w-ref."
+                )
+            w = matches[0]
+        _focus(w)
+        state = foreground_diagnostic(w.hwnd)
+        if state != "visible":
+            return f"NOT EXECUTED: window {state}. No input sent."
+        time.sleep(0.2)
+        if not visible_target(w.hwnd) or _describe(w.hwnd) != w:
+            return "NOT EXECUTED: transient focus or identity change. List windows again."
+        return f"Active window: {w.title}"
+    except (ValueError, RuntimeError, *_ERRORS) as exc:
+        return f"NOT EXECUTED: {exc}"

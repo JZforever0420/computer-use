@@ -62,15 +62,14 @@ class SafetyPolicy:
     def assess(self, action: Action, *, element_name: str = "") -> RiskAssessment:
         if not self.enabled:
             return RiskAssessment(RiskLevel.SAFE)
-        if action.kind == "key" and action.keys:
-            if _normalize(action.keys) in _DANGEROUS_KEYS:
-                return RiskAssessment(RiskLevel.HIGH, f"destructive key combo: {action.keys}")
+        if action.kind == "key" and action.keys and _normalize(action.keys) in _DANGEROUS_KEYS:
+            return RiskAssessment(RiskLevel.HIGH, f"destructive key combo: {action.keys}")
         if action.kind in ("type", "set_value") and action.text:
             lowered = action.text.lower()
             for token in _SENSITIVE_TEXT:
                 if token.lower() in lowered:
                     return RiskAssessment(RiskLevel.HIGH, f"sensitive text contains {token!r}")
-        if action.kind in ("invoke_element", "set_value") and element_name:
+        if action.kind in ("invoke_element", "set_value", "click") and element_name:
             lowered = element_name.lower()
             for token in _DANGEROUS_NAMES:
                 if token.lower() in lowered:

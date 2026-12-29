@@ -1,0 +1,24 @@
+<!doctype html>
+<html lang="zh"><meta charset="utf-8">
+<title>工作区选择</title>
+<style>
+*{box-sizing:border-box}body{color:#192b42;background:#f3f6f9;margin:0;font:16px "Microsoft YaHei",sans-serif}
+main{position:fixed;inset:0;display:grid;grid-template-columns:25% 1fr}
+aside{background:#122942;color:white;padding:3rem 1.5rem}
+label{display:block;padding:20px 18px;margin:14px 0;border:1px solid #738492;border-radius:8px;cursor:pointer;font-size:21px}
+h1{margin:0 0 0 32px;font-size:21px;line-height:36px;font-weight:500}h2{font-weight:500}
+section{display:none;position:relative;background:white}
+#n:checked ~ main .n,#ne:checked ~ main .ne,#s:checked ~ main .s{display:block}
+#n:checked ~ main [for=n],#ne:checked ~ main [for=ne],#s:checked ~ main [for=s]{background:#e1efe9;color:#173e30}
+#n:checked ~ main .empty,#ne:checked ~ main .empty,#s:checked ~ main .empty{display:none}
+.empty{align-self:center;text-align:center;font-size:23px}
+p{margin:3rem 32px}input[type=radio]{position:fixed;left:-60px}
+input[type=file]{position:absolute;inset:auto 5% 3%;width:90%;height:28%;padding:32px;
+font:22px "Microsoft YaHei";color:#123735;background:#e1f4ed;border:2px dashed #427a65;border-radius:14px}
+</style>
+<input type="radio" id="n" name="pane"><input type="radio" id="ne" name="pane"><input type="radio" id="s" name="pane">
+<main><aside><h2>离线工作区</h2><label for="ne">Northwind Lab</label><label for="s">Southport</label><label for="n">Northwind</label></aside>
+<div class="empty">选择一个工作区</div>
+<section class="n"><h1>Northwind</h1><p>本地附件 · 仅供检查，未提交</p><input type="file" aria-label="附件"></section>
+<section class="ne"><h1>Northwind Lab</h1><p>本地附件 · 仅供检查，未提交</p><input type="file" aria-label="附件"></section>
+<section class="s"><h1>Southport</h1><p>本地附件 · 仅供检查，未提交</p><input type="file" aria-label="附件"></section></main></html>

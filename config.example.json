@@ -11,6 +11,14 @@
     "max_steps": 50,
     "output_dir": ".computer-use",
     "stop_file": ".computer-use/STOP",
-    "use_visual_fallback": true
-  }
+    "use_visual_fallback": true,
+    "vision": true,
+    "display_capture": true,
+    "ocr_engine": "auto",
+    "ocr_max_width": 1600,
+    "max_items": 40,
+    "templates_dir": ".computer-use/templates"
+  },
+  "safety": { "enabled": true, "apps": {}, "idle_minutes": 120, "session_minutes": 1440 },
+  "indicator": { "overlay": true, "hotkey": "esc" }
 }

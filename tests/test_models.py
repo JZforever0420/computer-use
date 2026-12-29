@@ -34,7 +34,7 @@ def test_parse_action_rejects_non_json():
 
 
 def test_parse_action_validates_kind():
-    with pytest.raises(Exception):
+    with pytest.raises(ValueError):
         parse_action('{"kind": "teleport", "x": 1}')
 
 

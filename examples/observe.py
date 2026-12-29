@@ -12,8 +12,8 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from src.backends import create_backend  # noqa: E402
-from src.perception import render_tree  # noqa: E402
+from src.backends import create_backend
+from src.perception import render_tree
 
 
 def main() -> None:
