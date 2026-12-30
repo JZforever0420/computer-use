@@ -334,6 +334,58 @@ def _restore_from_tray(auto, label, hwnd):
             return
 
 
+def clamp_to_work_area(rect, work, margin=8):
+    """Fit ``rect`` inside ``work`` (both (left, top, right, bottom)).
+
+    Returns the rect unchanged when it already fits. Otherwise shifts it
+    inside, preserving size when possible and shrinking to the work area
+    minus ``margin`` when the window is larger than the work area.
+    """
+    left, top, right, bottom = rect
+    wl, wt, wr, wb = work
+    if wl <= left and top >= wt and right <= wr and bottom <= wb:
+        return rect
+    w, h = right - left, bottom - top
+    if w > wr - wl - 2 * margin:
+        left, right = wl + margin, wr - margin
+    elif right > wr:
+        left, right = left - (right - wr), wr
+    elif left < wl:
+        left, right = wl, wl + w
+    if h > wb - wt - 2 * margin:
+        top, bottom = wt + margin, wb - margin
+    elif bottom > wb:
+        top, bottom = top - (bottom - wb), wb
+    elif top < wt:
+        top, bottom = wt, wt + h
+    return left, top, right, bottom
+
+
+def _is_zoomed(hwnd):
+    return bool(ctypes.windll.user32.IsZoomed(ctypes.c_void_p(hwnd)))
+
+
+def ensure_in_work_area(hwnd):
+    """Move a restored window back inside its monitor's work area.
+
+    SW_RESTORE can resurrect a saved position that now lies off-screen
+    (e.g. a monitor was rearranged). Maximized windows already fill the
+    work area, so they are left alone.
+    """
+    if win32gui.IsIconic(hwnd) or _is_zoomed(hwnd):
+        return
+    rect = win32gui.GetWindowRect(hwnd)
+    monitor = win32api.MonitorFromWindow(hwnd, win32con.MONITOR_DEFAULTTONEAREST)
+    work = win32api.GetMonitorInfo(monitor)["Work"]
+    clamped = clamp_to_work_area(rect, work)
+    if clamped != rect:
+        win32gui.SetWindowPos(
+            hwnd, None, clamped[0], clamped[1],
+            clamped[2] - clamped[0], clamped[3] - clamped[1],
+            win32con.SWP_NOZORDER | win32con.SWP_NOACTIVATE,
+        )
+
+
 def _focus(w):
     hwnd = w.hwnd
     if _describe(hwnd) != w:
@@ -344,6 +396,7 @@ def _focus(w):
     if win32gui.IsWindowVisible(hwnd):
         if win32gui.IsIconic(hwnd):
             win32gui.ShowWindow(hwnd, win32con.SW_RESTORE)
+        ensure_in_work_area(hwnd)
         try:
             win32gui.SetForegroundWindow(hwnd)
         except win32gui.error:

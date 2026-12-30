@@ -78,6 +78,20 @@ def desktop(monkeypatch):
             FindWindow=fail,
             ShowWindow=restore,
             GetWindowRect=lambda h: (-1000 * h, 20, 25, 800),
+            IsZoomed=lambda h: False,
+            SetWindowPos=lambda *args: None,
+        ),
+    )
+    monkeypatch.setattr(
+        app,
+        "win32api",
+        SimpleNamespace(
+            GetLastInputInfo=lambda: d.input_stamp,
+            ShellExecute=fail,
+            GetSystemDirectory=fail,
+            MonitorFromWindow=lambda h, flag: 1,
+            # Wide enough to contain the fixture rects: clamping is a no-op.
+            GetMonitorInfo=lambda h: {"Work": (-5000, 0, 5000, 1000)},
         ),
     )
     monkeypatch.setattr(app, "time", SimpleNamespace(sleep=lambda _: None))
@@ -334,3 +348,46 @@ def test_find_window_by_visual_matches_ui_text_not_title(desktop, monkeypatch):
     assert app.find_window_by_visual("我的收藏", ocr=ocr) == 1
     with pytest.raises(ValueError, match="Found 0"):
         app.find_window_by_visual("不存在的文本", ocr=ocr)
+
+
+def test_clamp_to_work_area_keeps_inside_rect():
+    assert app.clamp_to_work_area((100, 100, 900, 700), (0, 0, 1536, 912)) == (100, 100, 900, 700)
+
+
+def test_clamp_to_work_area_shifts_overflow_back_inside():
+    # Window hanging off the right/bottom of the work area keeps its size.
+    assert app.clamp_to_work_area((1400, 800, 2200, 1300), (0, 0, 1536, 912)) == (736, 412, 1536, 912)
+    # Window above/left of the work area shifts down/right.
+    assert app.clamp_to_work_area((-200, -100, 600, 500), (0, 0, 1536, 912)) == (0, 0, 800, 600)
+
+
+def test_clamp_to_work_area_shrinks_oversized_window():
+    assert app.clamp_to_work_area((0, 0, 3000, 2000), (0, 0, 1536, 912)) == (8, 8, 1528, 904)
+
+
+def test_ensure_in_work_area_moves_offscreen_window(desktop, monkeypatch):
+    desktop.add(1, "Chat")
+    rects = {1: (4000, 1800, 5900, 2700)}  # saved position past the monitor edge
+    calls = []
+    monkeypatch.setattr(app, "_is_zoomed", lambda h: False)
+    monkeypatch.setattr(app.win32gui, "GetWindowRect", lambda h: rects[h])
+    monkeypatch.setattr(app.win32gui, "SetWindowPos", lambda *a: calls.append(a))
+    monkeypatch.setattr(app.win32api, "MonitorFromWindow", lambda h, flag: 42)
+    monkeypatch.setattr(app.win32api, "GetMonitorInfo", lambda h: {"Work": (3072, 847, 4992, 1879)})
+    app.ensure_in_work_area(1)
+    assert calls == [(1, None, 3092, 979, 1900, 900, app.win32con.SWP_NOZORDER | app.win32con.SWP_NOACTIVATE)]
+
+
+def test_ensure_in_work_area_skips_maximized_and_in_bounds(desktop, monkeypatch):
+    desktop.add(1, "Chat")
+    calls = []
+    monkeypatch.setattr(app, "_is_zoomed", lambda h: True)
+    monkeypatch.setattr(app.win32gui, "SetWindowPos", lambda *a: calls.append(a))
+    app.ensure_in_work_area(1)
+    assert calls == []
+    monkeypatch.setattr(app, "_is_zoomed", lambda h: False)
+    monkeypatch.setattr(app.win32gui, "GetWindowRect", lambda h: (3200, 900, 4800, 1800))
+    monkeypatch.setattr(app.win32api, "MonitorFromWindow", lambda h, flag: 42)
+    monkeypatch.setattr(app.win32api, "GetMonitorInfo", lambda h: {"Work": (3072, 847, 4992, 1879)})
+    app.ensure_in_work_area(1)
+    assert calls == []
