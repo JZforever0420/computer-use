@@ -291,3 +291,46 @@ def test_approximate_window_list_expires_old_refs(desktop):
     assert "Similar" in app.list_windows("Invenotry")
     with pytest.raises(ValueError, match="Stale"):
         app.find_window("w1")
+
+
+def test_find_window_by_process_matches_exe_not_title(desktop, monkeypatch):
+    desktop.add(1, "示例群 - 测试讨论")  # pid 11: Telegram, title is a chat name
+    desktop.add(2, "Telegram")  # pid 12: title matches, process does not
+    monkeypatch.setattr(
+        app, "_process_name", lambda pid: {11: "telegram.exe", 12: "chrome.exe"}.get(pid, "")
+    )
+    assert app.find_window_by_process("Telegram.EXE") == 1
+    with pytest.raises(ValueError, match="Found 0"):
+        app.find_window_by_process("missing.exe")
+    desktop.add(3, "another chat")  # pid 13
+    monkeypatch.setattr(
+        app, "_process_name", lambda pid: {11: "telegram.exe", 13: "telegram.exe"}.get(pid, "")
+    )
+    with pytest.raises(ValueError, match="Found 2"):
+        app.find_window_by_process("telegram.exe")
+
+
+def test_activate_by_process_focuses_and_reports_title(desktop, monkeypatch):
+    desktop.add(1, "示例群 - 测试讨论")
+    monkeypatch.setattr(app, "_process_name", lambda pid: "telegram.exe" if pid == 11 else "")
+    assert "Active window: 示例群 - 测试讨论" in app.activate_by_process("telegram.exe")
+    assert desktop.foreground == 1
+
+
+def test_find_window_by_visual_matches_ui_text_not_title(desktop, monkeypatch):
+    desktop.add(1, "示例群 - 测试讨论")
+    desktop.add(2, "Notes")
+    desktop.minimized.add(2)
+
+    def fake_image(hwnd):
+        return hwnd, (0, 0, 10, 10)  # opaque token; ocr keyed by it
+
+    monkeypatch.setattr("src.window_probe.window_image", fake_image)
+    ocr = SimpleNamespace(
+        search=lambda image, origin, needle: (
+            [{"text": "我的收藏", "center": (5, 5)}] if image == 1 else []
+        )
+    )
+    assert app.find_window_by_visual("我的收藏", ocr=ocr) == 1
+    with pytest.raises(ValueError, match="Found 0"):
+        app.find_window_by_visual("不存在的文本", ocr=ocr)

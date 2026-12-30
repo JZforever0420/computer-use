@@ -378,6 +378,73 @@ def focus_for_image(backend, title, guard):
     return w.title
 
 
+def find_window_by_process(exe_name: str) -> int:
+    """HWND of the one visible window owned by ``exe_name`` (e.g. telegram.exe).
+
+    Some apps title their window after the current document or chat, so a
+    title search misses them; the owning process is stable.
+    """
+    name = exe_name.strip().casefold()
+    if not name:
+        raise ValueError("Supply an executable name")
+    matches = [w for w in _windows() if _process_name(w.pid) == name]
+    if len(matches) != 1:
+        raise ValueError(f"Found {len(matches)} windows for {exe_name!r}. List windows again.")
+    return matches[0].hwnd
+
+
+def find_window_by_visual(needle: str, ocr=None) -> int:
+    """HWND of the one visible window whose UI shows ``needle`` text.
+
+    Last resort when neither title nor process identifies the window:
+    capture each visible window and OCR it. Skips minimized windows
+    and capture failures; requires exactly one match.
+    """
+    from .window_probe import window_image
+
+    if not needle.strip():
+        raise ValueError("Supply the exact UI text to look for")
+    if ocr is None:
+        from .visual import OcrLocator
+
+        ocr = OcrLocator()
+    wanted = "".join(needle.casefold().split())
+    matches = []
+    for w in _windows():
+        if win32gui.IsIconic(w.hwnd):
+            continue
+        try:
+            image, (x, y, _r, _b) = window_image(w.hwnd)
+        except Exception:  # noqa: BLE001 - one uncapturable window must not block the rest
+            continue
+        try:
+            hits = ocr.search(image, (x, y), wanted)
+        except Exception:  # noqa: BLE001 - OCR failure on one window is not fatal
+            continue
+        if any("".join(h["text"].casefold().split()) == wanted for h in hits):
+            matches.append(w.hwnd)
+    if len(matches) != 1:
+        raise ValueError(f"Found {len(matches)} windows showing {needle!r}.")
+    return matches[0]
+
+
+def activate_by_process(exe_name: str) -> str:
+    """Focus the one visible window owned by ``exe_name``; verify it landed."""
+    try:
+        hwnd = find_window_by_process(exe_name)
+        w = _describe(hwnd)
+        _focus(w)
+        state = foreground_diagnostic(w.hwnd)
+        if state != "visible":
+            return f"NOT EXECUTED: window {state}. No input sent."
+        time.sleep(0.2)
+        if not visible_target(w.hwnd) or _describe(w.hwnd) != w:
+            return "NOT EXECUTED: transient focus or identity change. List windows again."
+        return f"Active window: {w.title}"
+    except (ValueError, RuntimeError, *_ERRORS) as exc:
+        return f"NOT EXECUTED: {exc}"
+
+
 def activate(title: str, launch=None):
     key = title.strip().casefold()
     if not key:
