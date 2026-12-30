@@ -18,7 +18,7 @@ import win32process
 from comtypes import COMError
 from win32com.client import Dispatch
 
-from .app_switch import visible_target
+from .app_switch import ensure_in_work_area, visible_target
 
 _ERRORS = (OSError, pywintypes.error, pywintypes.com_error, COMError, AttributeError, TypeError)
 _SELECT_ONLY = 1 | 4 | 8 | 16  # SELECT, DESELECTOTHERS, ENSUREVISIBLE, FOCUSED
@@ -123,6 +123,7 @@ def _bring_forward(backend, hwnd):
     """Request focus for an already matched Explorer handle, without sending keys."""
     if win32gui.IsIconic(hwnd):
         win32gui.ShowWindow(hwnd, win32con.SW_RESTORE)
+    ensure_in_work_area(hwnd)
     try:
         win32gui.SetForegroundWindow(hwnd)
     except win32gui.error:

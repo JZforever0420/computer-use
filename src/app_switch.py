@@ -374,9 +374,12 @@ def ensure_in_work_area(hwnd):
     """
     if win32gui.IsIconic(hwnd) or _is_zoomed(hwnd):
         return
-    rect = win32gui.GetWindowRect(hwnd)
-    monitor = win32api.MonitorFromWindow(hwnd, win32con.MONITOR_DEFAULTTONEAREST)
-    work = win32api.GetMonitorInfo(monitor)["Work"]
+    try:
+        rect = win32gui.GetWindowRect(hwnd)
+        monitor = win32api.MonitorFromWindow(hwnd, win32con.MONITOR_DEFAULTTONEAREST)
+        work = win32api.GetMonitorInfo(monitor)["Work"]
+    except Exception:  # noqa: BLE001 - clamping is best-effort, never block activation
+        return
     clamped = clamp_to_work_area(rect, work)
     if clamped != rect:
         win32gui.SetWindowPos(
