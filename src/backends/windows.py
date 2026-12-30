@@ -29,7 +29,7 @@ enable_per_monitor_dpi()
 import pyautogui
 
 from ..app_switch import visible_target
-from ..execution import ExecutionBackend, PointerRequired
+from ..execution import ExecutionBackend, PointerRequired, TargetUnavailable
 from ..models import Element
 from ..perception import PerceptionBackend
 
@@ -253,6 +253,10 @@ class WindowsBackend(PerceptionBackend, ExecutionBackend):
                 )
         return "input sent, readback unconfirmed. Inspect the field before any retry."
 
+    def observe(self, *, max_depth: int = 20, max_elements: int = 400):
+        # Embedded documents can begin at depth 12, below the host's toolbar.
+        return super().observe(max_depth=max_depth, max_elements=max_elements)
+
     def snapshot(self, *, max_depth: int = 12, max_elements: int = 400) -> list[Element]:
         auto = self._auto
         self._controls = {}
@@ -381,7 +385,9 @@ class WindowsBackend(PerceptionBackend, ExecutionBackend):
             hit = win32gui.WindowFromPoint(pt)
             if not hit or win32gui.GetAncestor(hit, win32con.GA_ROOT) != target:
                 raise RuntimeError(
-                    "Point belongs to a different or occluding window. Inspect again."
+                    "Point belongs to a different or occluding window. No click. A window image "
+                    "can omit popups. Check the foreground and field focus or inspect native "
+                    "controls. Changing coordinate systems will not remove an obstruction."
                 )
 
     def pointer_identity(self, point: tuple[int, int]) -> tuple:
@@ -447,9 +453,12 @@ class WindowsBackend(PerceptionBackend, ExecutionBackend):
                 or hwnd != expected
                 or win32process.GetWindowThreadProcessId(hwnd)[1] != pid
             ):
+                from ..app_switch import owned_dialog_hint
+
                 raise RuntimeError(
                     "Selected window lost focus. No capture or input. Stop here if the task "
                     "requires it or a person took over. Do not retry or refocus automatically."
+                    + owned_dialog_hint(expected, pid, hwnd)
                 )
         return hwnd
 
@@ -469,14 +478,29 @@ class WindowsBackend(PerceptionBackend, ExecutionBackend):
         self._binding = None
         self._snapshot_window = None
 
+    def focus_token(self):
+        """Compare provider identity for Tab navigation, without reading any text."""
+        self.check_foreground()
+        hwnd = self._foreground()
+        token = _uia_identity(self._auto.GetFocusedControl)
+        if not token or not token[0] or self._foreground() != hwnd:
+            return None
+        return hwnd, token[0]
+
+    def changed_title_hint(self, ref: str) -> str:
+        from ..app_switch import changed_title_hint
+
+        return changed_title_hint(ref)
+
     def window_matches(self, label: str) -> bool:
         from ..matching import fold
 
         hwnd = win32gui.GetForegroundWindow()
-        if re.fullmatch(r"w[0-9]+",label.strip(),re.IGNORECASE):
+        if re.fullmatch(r"w[0-9]+", label.strip(), re.IGNORECASE):
             from ..app_switch import find_window
+
             try:
-                return find_window(label)==hwnd and hwnd==win32gui.GetForegroundWindow()
+                return find_window(label) == hwnd and hwnd == win32gui.GetForegroundWindow()
             except (ValueError, OSError, win32gui.error):
                 return False
         needle = fold(label)
@@ -577,18 +601,18 @@ class WindowsBackend(PerceptionBackend, ExecutionBackend):
     def _control(self, element_id: str):
         self.check_foreground()
         if element_id not in self._controls:
-            raise ValueError(f"Unknown element {element_id!r}. Observe again.")
+            raise TargetUnavailable(f"Unknown element {element_id!r}. Observe again.")
         control = self._controls[element_id]
         el = self._observed[element_id]
         if not control.IsEnabled or control.IsOffscreen or (control.Name or "").strip() != el.name:
-            raise RuntimeError("Control changed or is unavailable. Observe again.")
+            raise TargetUnavailable("Control changed or is unavailable. Observe again.")
         return control
 
     def control_point(self, element_id: str, point):
         control = self._control(element_id)
         rect = control.BoundingRectangle
         if rect.right <= rect.left or rect.bottom <= rect.top:
-            raise RuntimeError("Control has no clickable bounds")
+            raise TargetUnavailable("Control has no clickable bounds")
         x, y = point
         if not (rect.left <= x < rect.right and rect.top <= y < rect.bottom):
             return (rect.left + rect.right) // 2, (rect.top + rect.bottom) // 2
@@ -619,7 +643,7 @@ class WindowsBackend(PerceptionBackend, ExecutionBackend):
                 raise RuntimeError("UI Automation SetValue failed")
             return self._readback(control, text, replace=True)
         if self._observed[element_id].role != "EditControl":
-            raise ValueError("Target is not editable")
+            raise TargetUnavailable("Target is not editable")
         control.SetFocus()
         if not control.HasKeyboardFocus:
             raise RuntimeError("Could not focus the edit control")

@@ -32,10 +32,13 @@ class Target(BaseModel):
     region: tuple[int, int, int, int] | None = None
 
 
+ViewMode = Literal["auto", "tree", "both", "pixels", "icon", "ocr", "cursor"]
+
+
 class Observation(BaseModel):
     """What the agent sees in one step."""
 
-    source: Literal["tree", "visual"] = "tree"
+    source: Literal["tree", "visual", "both"] = "tree"
     elements: list[Element] = Field(default_factory=list)
     targets: list[Target] = Field(default_factory=list)
     truncated: bool = False
@@ -96,11 +99,23 @@ class Action(BaseModel):
         return self
 
 
+class ViewRequest(BaseModel):
+    """A standalone model may request new evidence without issuing an input action."""
+
+    kind: Literal["observe"] = "observe"
+    mode: ViewMode = "auto"
+    query: str = ""
+    region: tuple[int, int, int, int] | None = None
+    limit: int | None = Field(None, ge=1, le=200)
+    positions: bool = False
+
+
 class StepRecord(BaseModel):
     step: int
     observation_source: str
     element_count: int
-    action: Action
+    action: Action | ViewRequest
     ok: bool
     error: str | None = None
     feedback: str = ""
+    failure: Literal["not_executed", "unverified"] | None = None

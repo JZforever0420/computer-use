@@ -116,3 +116,65 @@ def test_fallback_disabled_never_captures():
     assert "no matching" in view.read()[1]
     with pytest.raises(ValueError, match="disabled"):
         view.read("pixels")
+
+
+def test_bounded_tree_prioritizes_document_controls_over_shell_placeholders():
+    chrome = [
+        Element(id=f"e{i}", role="ButtonControl", name="Back" if i == 1 else "", actions=["invoke"])
+        for i in range(1, 20)
+    ]
+    body = [
+        Element(id="e20", role="DocumentControl", name="Board", focused=True),
+        Element(id="e21", role="GroupControl", name="Panel", parent_id="e20"),
+        Element(
+            id="e22", role="ButtonControl", name="Details", parent_id="e21", actions=["invoke"]
+        ),
+    ]
+    b = SimpleNamespace(observe=lambda: Observation(elements=chrome + body), capture=unexpected)
+    summary, text = EdgeView(b).read(limit=2)
+    assert summary.truncated and "e20" in text and "Details" in text and "Back" not in text
+    assert EdgeView(b).read(query="Back", limit=1)[0].elements[0].id == "e1"
+
+
+def test_changed_controls_do_not_hide_related_field_or_disclose_its_value():
+    start = Element(
+        id="e1", role="ButtonControl", name="Toggle", actions=["invoke"], parent_id="p1"
+    )
+    a = Element(
+        id="e2",
+        role="EditControl",
+        name="Size",
+        parent_id="p1",
+        value="private",
+        actions=["set_value"],
+    )
+    state = [start, a]
+    view = EdgeView(SimpleNamespace(observe=lambda: Observation(elements=state)))
+    view.read()
+    state[:] = [
+        start.model_copy(update={"id": "e5", "parent_id": "p2"}),
+        a.model_copy(update={"id": "e6", "parent_id": "p2"}),
+        Element(id="e7", role="ButtonControl", name="Reset", actions=["invoke"]),
+    ]
+    obs, text = view.changes(origin=start)
+    assert "Reset" in text and "e6 Edit Size" in text and "private" not in text
+    assert {e.id for e in obs.elements} == {"e6", "e7"}
+
+
+def test_collapse_only_identical_nested_edit_surfaces_with_actual_bounds():
+    from src.perception import merge_button_labels
+
+    root = Element(
+        id="e6", role="EditControl", name="Width", bounds=(1, 2, 120, 50), actions=["set_value"]
+    )
+    child = root.model_copy(update={"id": "e7", "parent_id": "e6", "focused": True})
+    for change in [
+        {"parent_id": None},
+        {"name": "Height"},
+        {"enabled": False},
+        {"value": "other"},
+        {"bounds": (0, 0, 120, 50)},
+    ]:
+        assert len(merge_button_labels([root, child.model_copy(update=change)])) == 2
+    assert merge_button_labels([root, child]) == [root]
+    assert root.focused

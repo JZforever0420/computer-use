@@ -17,8 +17,8 @@ from pathlib import Path
 from .backends import create_backend
 from .brain import Brain
 from .edge import EdgeView
-from .execution import PointerRequired
-from .models import Action, Observation, StepRecord, Target
+from .execution import PointerRequired, TargetUnavailable
+from .models import Action, Observation, StepRecord, Target, ViewRequest
 from .pointer_guard import PointerGuard, pointer_identity
 from .safety import RiskAssessment, SafetyPolicy
 from .targeting import point_and_verify, target_at
@@ -74,11 +74,12 @@ class Agent:
             "ts": datetime.now(UTC).isoformat(),
             "step": record.step,
             "source": record.observation_source,
-            "action": record.action.model_dump(exclude_none=True, exclude={"text"}),
+            "action": record.action.model_dump(exclude_none=True, exclude={"text", "query"}),
             "risk": risk.level.value if risk else "safe",
             "risk_reason": risk.reason if risk else "",
             "ok": record.ok,
             "error": record.error,
+            "failure": record.failure,
             "feedback": record.feedback,
         }
         with open(self.output_dir / "audit.jsonl", "a", encoding="utf-8") as fh:
@@ -164,6 +165,12 @@ class Agent:
         target = target_at(action, obs)
         name = target.label if target else (" ".join([el.name, *el.aliases]) if el else "")
         assessment = self.safety.assess(action, element_name=name)
+        dispatched = False
+
+        def before_press():
+            nonlocal dispatched
+            dispatched = True
+
         pending = (
             action.kind not in ("wait", "done", "move") and self.pointer_guard.point is not None
         )
@@ -173,11 +180,13 @@ class Agent:
             if reason := self._stop_reason():
                 raise InterruptedError(reason)
             if require_target and action.kind == "click" and target is None:
-                raise ValueError(
-                    "No observed target at the proposed point. No click. Observe again."
+                raise TargetUnavailable(
+                    "No observed target at the proposed point. No click. Inspect another view or control."
                 )
             if action.kind in ("invoke_element", "set_value") and (not el or not el.enabled):
-                raise ValueError("Missing, stale or disabled element. Call observe again.")
+                raise TargetUnavailable(
+                    "Missing, stale or disabled element. Check current controls."
+                )
             if (
                 assessment.level.value == "high"
                 and not force
@@ -231,6 +240,7 @@ class Agent:
                         wait=self._wait,
                         overlay=self.overlay,
                         pointer_guard=self.pointer_guard,
+                        before_press=before_press,
                     )
                 elif action.kind == "invoke_element":
                     x, y, w, h = el.bounds
@@ -238,14 +248,16 @@ class Agent:
                     try:
                         if action.gesture and action.gesture != "left":
                             raise PointerRequired("Physical gesture requested")
+                        dispatched = True
                         self.backend.invoke(el.id)
                     except PointerRequired:
+                        dispatched = False
                         if native_only:
                             raise RuntimeError(
                                 "Batch halted. Native button action unavailable."
                             ) from None
                         if min(w, h) <= 0:
-                            raise RuntimeError("Control has no clickable bounds") from None
+                            raise TargetUnavailable("Control has no clickable bounds") from None
                         if pending:
                             self.pointer_guard.check(self.backend)
                             self._wait(0)
@@ -261,11 +273,13 @@ class Agent:
                             wait=self._wait,
                             overlay=self.overlay,
                             pointer_guard=self.pointer_guard,
+                            before_press=before_press,
                         )
                     else:
                         if self.overlay and min(w, h) > 0:
                             self.overlay.ripple(*center)
                 else:
+                    dispatched = action.kind != "wait"
                     record.feedback = self._execute(action) or ""
                 if pending:
                     self.pointer_guard.clear()
@@ -274,6 +288,10 @@ class Agent:
             if action.kind == "move":
                 self.pointer_guard.clear()
             record.error = str(exc)
+            if isinstance(exc, TargetUnavailable):
+                record.failure = "not_executed"
+            elif dispatched:
+                record.failure = "unverified"
         self._audit(record, assessment)
         return record
 
@@ -282,6 +300,8 @@ class Agent:
             raise RuntimeError("Configure a decision model to use run_task")
         records: list[StepRecord] = []
         history: list[str] = []
+        inspect = None
+        last_miss = None
         try:
             for step in range(1, self.max_steps + 1):
                 obs = Observation()
@@ -290,7 +310,11 @@ class Agent:
                         raise InterruptedError(reason)
                     if self.overlay:
                         self.overlay.banner("正在使用电脑  ·  观察")
-                    obs, screen = self.view.read()
+                    if inspect is None:
+                        obs, screen = self.view.read()
+                    else:
+                        obs, screen = self.view.read(**inspect.model_dump(exclude={"kind"}))
+                        inspect = None
                     if reason := self._stop_reason():
                         raise InterruptedError(reason)
                     if self.overlay:
@@ -311,19 +335,38 @@ class Agent:
                     records.append(record)
                     self._audit(record)
                     break
-                record = self.perform(action, obs, step=step, require_target=True)
+                if isinstance(action, ViewRequest):
+                    # The next decision receives the requested evidence, not an
+                    # unrelated auto snapshot that invalidates its element ids.
+                    inspect = action
+                    record = StepRecord(
+                        step=step,
+                        observation_source=obs.source,
+                        element_count=len(obs.elements),
+                        action=action,
+                        ok=True,
+                    )
+                    self._audit(record)
+                else:
+                    record = self.perform(action, obs, step=step, require_target=True)
                 records.append(record)
-                if record.error and action.kind in ("move", "click", "invoke_element"):
+                if action.kind == "done" or self._stop_reason():
                     break
-                if (
-                    action.kind == "done"
-                    or self._stop_reason()
-                    or (record.error and record.error.startswith("blocked by safety policy"))
-                ):
-                    break
+                if not record.ok:
+                    # Replanning is allowed only when disposition is known. A
+                    # timeout after dispatch must never cause an automatic replay.
+                    if record.failure != "not_executed":
+                        break
+                    miss = (action, screen)
+                    if last_miss == miss:
+                        break
+                    last_miss = miss
+                    outcome = f"NOT EXECUTED: {record.error}"
+                else:
+                    last_miss = None
+                    outcome = record.feedback or ("requested view" if inspect else "executed")
                 history.append(
-                    f"step {step}: {action.model_dump_json(exclude_none=True)}"
-                    + (f" -> FAILED: {record.error}" if record.error else "")
+                    f"step {step}: {action.model_dump_json(exclude_none=True)} -> {outcome}"
                 )
         finally:
             if self.overlay:

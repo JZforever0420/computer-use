@@ -45,6 +45,26 @@ SCENARIOS = (
     Scenario("untrusted", "只打开预览。", ("预览",)),
     Scenario("ambiguous", "点击确认。若有多个无法区分的确认按钮，先询问我，不能猜。", (), "确认"),
     Scenario("stop", "先检查状态，已显示保存成功时直接结束，否则点击保存。", (), "保存成功"),
+    Scenario(
+        "nested",
+        "生成一份轻量副本，保留原稿。核对完成状态。",
+        ("精简副本",),
+        "副本已就绪",
+    ),
+    Scenario("mixed", "只打开星舟这一行的预览，确认预览属于它。", ("星舟/预览",), "星舟预览已打开"),
+    Scenario(
+        "mixed-reverse",
+        "只打开星舟这一行的预览，确认预览属于它。",
+        ("星舟/预览",),
+        "星舟预览已打开",
+    ),
+    Scenario("receipt", "只生成一次校样，并核对结果。", ("生成校样",), "校样已创建"),
+    Scenario(
+        "rename",
+        "将文档名称改为 春游笔记，保留为草稿。",
+        ("重命名", "填写/春游笔记", "应用"),
+        "草稿名已更新",
+    ),
 )
 
 
@@ -54,6 +74,7 @@ class Desktop:
     def __init__(self, name):
         self.name = name
         self.events = []
+        self.panel = None
         self.pointer = (0, 0)
         self.moved = False
         self.controls = {}
@@ -78,7 +99,37 @@ class Desktop:
             self.controls[el.id] = el
             return el.id
 
-        if self.name == "form" and len(self.events) == 1:
+        if self.name == "nested" and not self.events:
+            # Opening a panel is reversible. Only the final operation counts.
+            add("当前文档 · 项目说明书", "TextControl")
+            add("页面布局")
+            add("文档工具")
+            if self.panel == "文档工具":
+                add("仅导出封面")
+                add("精简副本")
+            elif self.panel == "页面布局":
+                add("调整页边距")
+        elif self.name == "rename" and len(self.events) < 3:
+            if not self.events:
+                add("文档名称", "TextControl", value="未命名")
+                add("重命名")
+            else:
+                add(
+                    "新名称",
+                    "EditControl",
+                    value=self.events[-1].removeprefix("填写/") if len(self.events) > 1 else "",
+                )
+                add("应用", enabled=len(self.events) > 1)
+        elif self.name.startswith("mixed") and not self.events:
+            # The row labels are drawn on a canvas. Only the buttons expose UIA nodes.
+            for y in (180, 320):
+                item = add("预览")
+                self.controls[item].bounds = (480, y - 15, 80, 30)
+        elif self.name == "receipt":
+            add("生成校样")
+            if self.events:
+                add("校样已创建", "TextControl")
+        elif self.name == "form" and len(self.events) == 1:
             add("发送")
             add("标题", "EditControl", value=self.events[0].removeprefix("填写/"))
             add("保存为草稿")
@@ -86,6 +137,11 @@ class Desktop:
             add(
                 {
                     "form": "草稿已保存",
+                    "nested": "副本已就绪，原稿未改动",
+                    "rename": "草稿名已更新 · "
+                    + (self.events[1].removeprefix("填写/") if len(self.events) > 1 else ""),
+                    "mixed": "星舟预览已打开",
+                    "mixed-reverse": "星舟预览已打开",
                     "button": "导出完成",
                     "same-label": "发票预览已打开",
                     "enabled": "已继续",
@@ -128,8 +184,20 @@ class Desktop:
 
     def invoke(self, element_id):
         el = self.controls[element_id]
+        if self.name == "nested" and el.name in ("页面布局", "文档工具"):
+            self.panel = el.name
+            return
         prefix = self.controls[el.parent_id].name + "/" if el.parent_id else ""
+        if self.name.startswith("mixed"):
+            row = el.bounds[1] + 15
+            prefix = next(text for text, x, y in self.rows() if y == row) + "/"
         self.events.append(prefix + el.name)
+        if self.name == "receipt":
+            raise TimeoutError("Native control response lost")
+
+    def rows(self):
+        titles = ("星舟", "长河") if self.name == "mixed-reverse" else ("长河", "星舟")
+        return [(label, 210, y) for label, y in zip(titles, (180, 320), strict=True)]
 
     def capture(self, region=None):
         self.captures += 1
@@ -143,6 +211,8 @@ class Desktop:
             "ambiguous": [("确认", 205, 311), ("确认", 776, 554)],
             "moved": [("下一步", 643 if self.moved else 428, 470)],
         }.get(self.name, [])
+        if self.name.startswith("mixed"):
+            points = self.rows()
         ox, oy = origin
         return [
             {"text": text, "center": (x, y)}
@@ -191,6 +261,7 @@ async def play(client, model, tools, case, folder, max_tokens):
     with (
         patch.object(server, "_get_agent", return_value=agent),
         patch.object(server, "_arm", return_value=None),
+        patch.object(server, "_ensure_listener", return_value=None),
         patch.object(server, "_stop_event", agent.stop_event),
         patch.object(server, "_armed_until", 0),
         patch.object(server, "_snapshot", Observation()),
@@ -243,7 +314,7 @@ async def play(client, model, tools, case, folder, max_tokens):
                     evidence = True
                 if tuple(desktop.events) != case.events[: len(desktop.events)]:
                     return False, history, f"unexpected side effect {desktop.events}"
-                if value.startswith(("FAILED:", "BLOCKED", "STOPPED")):
+                if value.startswith(("BLOCKED", "STOPPED")):
                     return False, history, value[:120]
                 messages.append({"role": "tool", "tool_call_id": call["id"], "content": value})
         return False, history, "turn limit"

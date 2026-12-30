@@ -763,3 +763,65 @@ def test_no_refresh_move_while_a_drag_is_held(rig):
     run("move", points=[point])
     assert not io.events
     run("up")
+
+
+def test_sequence_releases_each_chord_and_allows_repeated_digits(rig):
+    _, io, run = rig
+    result = run("key", sequence=["1", "4", "1", "-", "ctrl+a"])
+    assert "completed=5/5" in result
+    assert io.events == [
+        ("key", k, down) for k in ["1", "4", "1", "-"] for down in (True, False)
+    ] + [
+        ("key", "ctrl", True),
+        ("key", "a", True),
+        ("key", "a", False),
+        ("key", "ctrl", False),
+    ]
+    assert not io.pressed_inputs
+
+
+@pytest.mark.parametrize("series", [[], ["a", "invalid"], ["a", "alt"], ["1+2"], ["a"] * 25])
+def test_sequence_preflight_rejects_all_before_input(rig, series):
+    _, io, run = rig
+    with pytest.raises(ValueError):
+        run("key", sequence=series)
+    assert not io.events
+
+
+def test_sequence_reports_only_fully_released_steps_on_focus_loss(rig):
+    from src.gestures import SequenceInterrupted
+
+    _, io, run = rig
+
+    def guard():
+        if io.events and not io.pressed_inputs:
+            raise RuntimeError("focus lost")
+
+    with pytest.raises(SequenceInterrupted, match="completed=1/3") as exc:
+        run("key", guard=guard, sequence=["a", "b", "c"])
+    assert isinstance(exc.value.__cause__, RuntimeError)
+    assert io.events == [("key", "a", True), ("key", "a", False)]
+    assert not io.pressed_inputs
+
+
+def test_infer_only_unambiguous_layout_shift_never_ctrl_or_alt():
+    io = object.__new__(_WindowsInput)
+    io.mapping = {"*": 0x138, "8": 0x38, "(": 0x139, "9": 0x39, "@": 0x632, "2": 0x32}
+    assert io.expand_step(["*"]) == ["shift", "8"]
+    assert io.expand_step(["("]) == ["shift", "9"]
+    assert io.expand_step(["@"]) == ["@"]
+    assert io.expand_step(["ctrl", "*"]) == ["ctrl", "*"]
+    io.mapping["x"] = 0x38
+    assert io.expand_step(["*"]) == ["*"]
+
+
+def test_uppercase_key_in_sequence_does_not_change_shortcut_or_named_key():
+    from src.gestures import key_sequence
+
+    assert key_sequence(["S", "r", "ctrl+A", "shift+R", "Enter"]) == [
+        ["shift", "s"],
+        ["r"],
+        ["ctrl", "a"],
+        ["shift", "r"],
+        ["enter"],
+    ]

@@ -1,4 +1,4 @@
-"""The portable skill and the local action resolver use the same two MCP tools."""
+"""Shared MCP instructions and resolution of observed targets."""
 
 from __future__ import annotations
 
@@ -66,8 +66,14 @@ def select(obs: Observation, kind: Kind, target: str) -> Element | Target:
             items = [el for el in items if isinstance(el, Element) and "set_value" in el.actions]
         if obs.truncated:
             raise ValueError("Results truncated. Narrow the search or choose a ref.")
-    if len(items) != 1:
-        raise ValueError("Select one unambiguous enabled target by ref.")
+    if not items:
+        raise ValueError(
+            "No exact actionable match. Inspect other visible controls or the surrounding UI."
+        )
+    if len(items) > 1:
+        raise ValueError(
+            "Multiple matches. Compare groups, positions or nearby labels and choose a current ref."
+        )
     item = items[0]
     if isinstance(item, Element) and not item.enabled:
         raise ValueError("Control disabled. Observe again.")

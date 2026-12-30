@@ -36,7 +36,7 @@ def _rect(values) -> Rect:
     return x, y, w, h
 
 
-def _window(backend):
+def window_identity(backend):
     """Include geometry. The same handle can move between differently scaled screens."""
     if hasattr(backend, "frame_identity"):
         return backend.frame_identity()
@@ -67,6 +67,14 @@ def _window(backend):
         return window, backend._bounds(window)
     # A custom backend may instead implement only remember_window/check_foreground.
     return getattr(backend, "binding", None)
+
+
+def check_window(backend, identity):
+    """Reject any result assembled across different windows or display geometry."""
+    if hasattr(backend, "check_foreground"):
+        backend.check_foreground()
+    if identity != window_identity(backend):
+        raise RuntimeError("Window or geometry changed. Capture a new frame.")
 
 
 def _display(backend, identity, region):
@@ -180,12 +188,7 @@ class VisionFrames:
     def clear(self):
         self._frame = None
 
-    @staticmethod
-    def _guard(backend, identity):
-        if hasattr(backend, "check_foreground"):
-            backend.check_foreground()
-        if identity != _window(backend):
-            raise RuntimeError("Window or geometry changed. Capture a new frame.")
+    _guard = staticmethod(check_window)
 
     def capture(
         self, backend, *, region=None, display=False, max_side=1440, grid=False, source_frame=""
@@ -198,7 +201,7 @@ class VisionFrames:
             region = _rect(region)
         if hasattr(backend, "remember_window"):
             backend.remember_window()
-        identity = _window(backend)
+        identity = window_identity(backend)
         if previous and (identity != previous.identity or display != previous.display):
             raise RuntimeError("Zoom context changed. Capture a new frame.")
         image, origin = (
@@ -228,6 +231,13 @@ class VisionFrames:
             f"Use returned-image pixels with this frame: [0,0] top left to [{width - 1},{height - 1}] bottom right. "
             f"Zoom region [x,y,width,height]. Desktop bounds [{x},{y},{w},{h}]."
         )
+        if previous:
+            text += " Zoom replaces the previous frame. Use only this image for coordinates."
+        if not display:
+            from .path_hints import stroke_hint
+
+            if hint := stroke_hint(image):
+                text += "\n" + hint
         track = None
         if region and max(image.size) <= 1400:
             from .track_hints import detect_track
@@ -235,7 +245,7 @@ class VisionFrames:
             track = detect_track(image)
             if track:
                 thumb, low, high = track
-                text += f"\nTrack detected. Thumb {thumb}, travel {low} to {high}. Use gesture(action='drag',frame='{token}',track_fraction=0..1) instead of points."
+                text += f"\nTrack detected. Thumb {thumb}, travel {low} to {high}. Optional drag with track_fraction=0..1 if consistent with the image."
         if grid:
             text += "\n" + _grid(image)
         with io.BytesIO() as buf:

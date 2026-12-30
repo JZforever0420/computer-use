@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import itertools
 import json
 import time
 from datetime import UTC, datetime
@@ -9,7 +10,8 @@ from typing import Literal
 
 from mcp.server.fastmcp import Image
 
-from .gestures import Gestures, normalize_keys
+from .execution import tab_feedback, tab_focus
+from .gestures import Gestures, SequenceInterrupted, key_sequence, normalize_keys
 from .models import Action
 from .safety import RiskLevel
 from .vision_frames import VisionFrames
@@ -50,10 +52,23 @@ def drag_evidence(before, after, points):
         bool(delta.crop((x - left - 9, y - top - 9, x - left + 10, y - top + 10)).getbbox())
         for x, y in points
     ]
-    return (
-        f"{delta.histogram()[255]} changed pixels; change near {sum(changed)}/{len(changed)} waypoints",
-        changed,
-    )
+    message = f"{delta.histogram()[255]} changed pixels, change near {sum(changed)}/{len(changed)} waypoints"
+    if len(points) > 2:
+        # Changes at vertices alone can be cursor dots or handles. Sample the
+        # interior of each segment without interpreting the user's drag intent.
+        samples = []
+        for (x, y), (u, v) in itertools.pairwise(points):
+            if max(abs(u - x), abs(v - y)) < 36:
+                continue
+            for fraction in (0.25, 0.5, 0.75):
+                a = round(x + (u - x) * fraction) - left
+                b = round(y + (v - y) * fraction) - top
+                samples.append(bool(delta.crop((a - 5, b - 5, a + 6, b + 6)).getbbox()))
+        if samples:
+            message += f", along path {sum(samples)}/{len(samples)} samples"
+            if 2 * sum(samples) < len(samples):
+                message += ". Little change along the path. For a stroke, inspect the canvas and active tool before considering a slower or segmented drag"
+    return message, changed
 
 
 class Interaction:
@@ -172,6 +187,7 @@ class Interaction:
             points: list[list[int]] | None = None,
             window: str = "",
             keys: list[str] | None = None,
+            sequence: list[str] | None = None,
             modifiers: list[str] | None = None,
             duration: float = 0,
             repeat: int = 1,
@@ -191,8 +207,11 @@ class Interaction:
             Browser auto-scroll usually needs a middle click then a separate mouse move.
             For right_click optionally set dismiss_after=0..20 seconds to inspect and then
             close a verified popup without selecting anything. No dismissal by default.
-            For a detected slider in a zoom frame use drag with track_fraction=0..1
-            (left/top to right/bottom) instead of points. key supports repeat. hold_key uses seconds. scroll uses direction and amount.
+            An unambiguous slider can take track_fraction=0..1 (left/top to right/bottom)
+            or explicit visible points. key uses keys for ONE chord (optional repeat).
+            For separate presses on a fixed panel use key with window and sequence instead
+            (1..24 entries, e.g. ["2","3","tab","ctrl+a"]). hold_key uses seconds.
+            scroll uses direction and amount.
             Optional ctrl,shift,alt modifiers. Observe after acting; never replay blindly."""
             agent = get_agent()
             start = time.monotonic()
@@ -258,11 +277,41 @@ class Interaction:
                 )
                 if not allowed and hasattr(b, "check_access"):
                     b.check_access("control")
-                if action in ("key", "hold_key"):
-                    chord = normalize_keys([*(modifiers or []), *(keys or [])])
+                if sequence is not None:
+                    if (
+                        action != "key"
+                        or not window.strip()
+                        or keys
+                        or modifiers
+                        or repeat != 1
+                        or duration
+                        or points
+                        or frame
+                    ):
+                        raise ValueError(
+                            "Use key with window and sequence alone for separate presses"
+                        )
+                    chords = key_sequence(sequence)
+                    literal = "".join(
+                        c[-1] if len(c[-1]) == 1 and c[:-1] in ([], ["shift"]) else " "
+                        for c in chords
+                    )
+                    if (
+                        agent.safety.assess(Action(kind="type", text=literal)).level
+                        == RiskLevel.HIGH
+                    ):
+                        raise PermissionError("Blocked sensitive input in sequence.")
+                elif action in ("key", "hold_key"):
+                    chords = [normalize_keys([*(modifiers or []), *(keys or [])])]
+                else:
+                    chords = []
+                for chord in chords:
                     risk = agent.safety.assess(Action(kind="key", keys=chord))
                     if risk.level == RiskLevel.HIGH:
-                        raise PermissionError("Blocked high-risk chord. Obtain approval via act.")
+                        raise PermissionError(
+                            "BLOCKED high-risk chord. No equivalent clicks. "
+                            "Only an explicitly approved action may use act with force."
+                        )
                 raw = points or []
                 if any(len(p) != 2 for p in raw):
                     raise ValueError("Each point is [x,y]")
@@ -296,6 +345,8 @@ class Interaction:
                 def check_window():
                     agent._wait(0)
                     cross() if cross else b.check_foreground()
+                    if sequence is not None and not b.window_matches(window):
+                        raise RuntimeError("Window changed during key sequence")
 
                 check_window()
                 arm(agent)
@@ -366,6 +417,7 @@ class Interaction:
                     landing.clear()
                     agent._wait(0)
 
+                focus = tab_focus(b, chords[0] if len(chords) == 1 and action == "key" else None)
                 message = self.mouse.run(
                     action,
                     points=xy,
@@ -373,6 +425,7 @@ class Interaction:
                     modifiers=modifiers or [],
                     duration=duration,
                     repeat=repeat,
+                    **({"sequence": sequence} if sequence is not None else {}),
                     direction=direction,
                     amount=amount,
                     guard=guard,
@@ -433,7 +486,14 @@ class Interaction:
                         message += f". Result check unavailable ({type(exc).__name__}). Inspect before retry."
                 if agent.overlay and xy and action not in ("down", "move"):
                     agent.overlay.ripple(*xy[-1])
+                message += tab_feedback(b, focus, agent._wait)
+                if self.frames.last_id and action not in ("move", "down"):
+                    message = message.rstrip(".") + ". Frame expired after input."
                 return f"executed: {message}"
+            except SequenceInterrupted as exc:
+                info["completed"] = exc.completed
+                status = "STOPPED" if agent._stop_reason() else "PARTIAL"
+                return f"{status}: {exc} Do not replay completed steps."
             finally:
                 if not info["ok"] and self.mouse.held:
                     self.mouse.release()

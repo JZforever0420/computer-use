@@ -141,7 +141,9 @@ class _SaveDialog:
         self.identity = win32process.GetWindowThreadProcessId
         self.hwnd = self.g.GetForegroundWindow()
         if not self.hwnd or self.g.GetClassName(self.hwnd) != "#32770":
-            raise ValueError("Bring the standard Save As dialog to the foreground first")
+            raise ValueError(
+                "No standard Save As dialog in front. No save requested by this dialog handler. Inspect the active UI for custom export or save options."
+            )
         self.owner = self.identity(self.hwnd)
         binding = getattr(backend, "binding", None)
         if binding and (
@@ -515,7 +517,9 @@ def open_save_dialog(agent, interaction, title, path):
         if b.binding != (popup, source.pid):
             raise RuntimeError("Save As dialog changed during binding.")
         return popup
-    raise RuntimeError("Save As dialog not detected after shortcut. Inspect before continuing.")
+    raise RuntimeError(
+        "Shortcut sent. No standard Save As dialog detected. Check the active window and file state before choosing another route."
+    )
 
 
 def save_as(agent, path: str) -> str:

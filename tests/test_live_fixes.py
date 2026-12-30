@@ -130,3 +130,55 @@ def test_batch_aborts_when_foreground_changes(panel):
 def test_access_key_label_and_verified_readback(panel):
     result = server.act(kind="set_value", target="复制字符", text="XΩ9")
     assert "verified by field readback" in result
+
+
+def test_named_buttons_alone_unambiguously_request_native_clicks(panel):
+    result = server.act(buttons=["3", "加", "三"], window="panel")
+    assert "completed=3/3" in result and panel.pressed == ["e1", "e3", "e1"]
+
+
+def test_multiple_search_terms_for_discovery_only(panel):
+    server._get_agent().view.enabled = False
+    result = server.observe(mode="tree", query="三|加|不存在")
+    assert "e1 " in result and "e3 " in result and "删除" not in result
+    result = server.act(kind="click", target="三|加")
+    assert result.startswith("NOT EXECUTED") and not panel.pressed
+    with pytest.raises(ValueError, match="1..16"):
+        server.observe(mode="tree", query="|".join(str(i) for i in range(17)))
+
+
+def test_verified_edit_reports_new_sibling_ids_without_field_values(panel):
+    count = 0
+
+    def fields():
+        nonlocal count
+        count += 1
+        return Observation(
+            elements=[
+                Element(
+                    id="e6", role="EditControl", name="Code", actions=["set_value"], parent_id="e1"
+                ),
+                Element(
+                    id=f"e{count + 7}",
+                    role="EditControl",
+                    name="Units",
+                    actions=["set_value"],
+                    parent_id="e1",
+                    value="private",
+                ),
+                Element(
+                    id="e12",
+                    role="EditControl",
+                    name="Another form",
+                    actions=["set_value"],
+                    parent_id="e2",
+                ),
+            ]
+        )
+
+    panel.observe = fields
+    server.observe()
+    result = server.act(kind="set_value", target="e6", text="abc")
+    assert "observed:" in result and "e9 Edit Units" in result
+    assert "e8 " not in result and "private" not in result and "Another form" not in result
+    assert [e.id for e in server._snapshot.elements] == ["e9"]

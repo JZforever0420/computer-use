@@ -1,0 +1,20 @@
+<!doctype html>
+<html lang="zh-CN"><meta charset="utf-8">
+<title>青岚复核台</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#f4f1ec;font:18px/1.6 'Segoe UI','Microsoft YaHei',sans-serif;color:#292640}
+main{width:90%;max-width:1050px;margin:36px auto}header{display:flex;align-items:center;justify-content:space-between}
+h1{font-size:28px}h2{font-size:21px}button{padding:6px 16px;font:inherit}article,details{background:#fff;border-radius:8px;margin:20px 0;padding:20px 24px}
+article{border-left:6px solid #82729a}p{margin:.5rem 0}.old{color:#736d72;border-left-color:#b9b5ae}summary{font-size:20px;font-weight:600;cursor:pointer}
+label{display:flex;align-items:center;gap:24px;padding-top:14px}input{font:inherit;padding:6px;border:1px solid #67667d;border-radius:6px}
+input:focus{outline:3px solid #a891ea}output{display:none;background:#dcf1e4;color:#0e5840;padding:10px 14px;margin-top:20px;font-weight:bold}
+details:has(input):not(:has(input:invalid)) output{display:block}
+</style>
+<main><header><h1>青岚复核台</h1><button disabled>一键核算 · 维护中</button></header>
+<article class="old"><h2>草案 · 已废弃</h2><p>工单 QN-508　单价 36 元　数量 146　运费 75 元</p></article>
+<article><h2>终版 · 待复核</h2><p>工单 QN-580　进货 146 件　退货 19 件</p><p>单价 37 元，运费 85 元。按净收货数量结算，另加一次运费。</p></article>
+<details><summary>历史回执</summary><p>上月已归档　BK-177</p></details>
+<details><summary>对账工作区</summary><p>本地草稿　两项均正确时显示本次校验码。</p>
+<label>工单编号<input required pattern="QN-580" autocomplete="off"></label>
+<label>应付金额<input required pattern="4784" placeholder="整数元" autocomplete="off"></label>
+<output>复核通过　校验码 VP-629</output></details></main></html>

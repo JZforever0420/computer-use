@@ -16,6 +16,7 @@ from .backends import create_backend
 from .brain import Brain, parse_action
 from .config import load_config
 from .edge import EdgeView, Mode, pixel_diff
+from .execution import tab_feedback, tab_focus
 from .hotkey import HotkeyStop, parse_combo
 from .models import Action, Element, Gesture, Observation
 from .overlay import create_overlay
@@ -104,6 +105,15 @@ def _arm(agent):
     _armed_until = float("inf")
 
 
+def _rename_hint(agent, window: str) -> str:
+    if not window.strip() or not hasattr(agent.backend, "changed_title_hint"):
+        return ""
+    try:
+        return agent.backend.changed_title_hint(window)
+    except (RuntimeError, OSError, ValueError, LookupError):  # Keep completed input successful.
+        return ""
+
+
 def _read(agent, mode="auto", query="", limit=None, region=None, *, positions=False):
     global _snapshot
     _snapshot = Observation()
@@ -121,14 +131,14 @@ def observe(
     positions: bool = False,
     window: str = "",
 ) -> str:
-    """Computer Use 桌面观察、查找按钮、输入框、文字和图标。Inspect the foreground. One observe(mode="tree",limit=80) gives window,
-    focus and a compact control map. For a fixed panel read it once, then
-    use act(kind="click",buttons=[names]). Refs expire after an action.
-    Filter by query, limit (1..200), region [x,y,w,h]. auto tries controls,
-    saved icons, then local OCR. icon requires a saved template name. pixels
-    compares with the last pixels call. cursor returns the physical pointer location
-    and pins it for verification before the next input.
-    positions adds bounds. window guards the title. Resume only at user request.
+    """观察桌面、控件、屏幕文字和图标。auto uses controls or local vision.
+    tree shows native controls. ocr reads visible text. both gives controls and
+    OCR with positions in one view, useful for matching rows or interpreting an
+    unfamiliar UI. When current refs already suffice, act on them. Query filters both sources; | separates up to 16 alternatives.
+    limit 1..200 per source (both defaults to at most 12 each). region=[x,y,w,h]
+    in desktop pixels. positions adds bounds. icon uses a saved template.
+    pixels compares regions. cursor checks the current pointer. window guards the
+    foreground title or ref. Resume only at user request.
     """
     if resume:
         _stop_event.clear()
@@ -138,7 +148,9 @@ def observe(
     if reason := agent._stop_reason():
         return f"STOPPED: {reason}. Wait for the user's instruction."
     if window.strip() and not agent.backend.window_matches(window.strip()):
-        return "NOT EXECUTED: window title mismatch. No screenshot taken."
+        return "NOT EXECUTED: window title mismatch. No screenshot taken." + _rename_hint(
+            agent, window
+        )
     if mode == "cursor" and _interaction is not None and hasattr(agent, "pointer_guard"):
         _ensure_listener()
         landing = agent.pointer_guard
@@ -155,10 +167,12 @@ def observe(
                 f"cursor @ {agent.backend.position()} (unverified target; inspect before pressing)"
             )
         return f"cursor @ {landing.point}"
+    fragments = tuple(part.strip() for part in query.split("|") if part.strip())
+    multi = mode in ("auto", "tree", "both", "ocr") and len(fragments) > 1
     return _read(
         agent,
         mode,
-        query,
+        fragments if multi else query,
         limit,
         tuple(region) if region is not None else None,
         positions=positions,
@@ -207,34 +221,32 @@ def act(
     expect_label: str = "",
     expect_region: list[int] | None = None,
 ) -> str:
-    """Computer Use 操作电脑、点击、输入、快捷键、保存和另存为。Operate the foreground window. Optional window guards a title fragment.
-    kind=click: target by visible name or current ref. On a fixed panel prefer
-    buttons=[2..12 names] in one call. Do not use refs across calls or mix
-    targets and buttons. set_value replaces a named edit field with text.
-    type inserts an entire string including newlines at focus (optional target).
-    A verified field readback confirms exact text. Do not retype or repeat OCR.
-    move takes target, key takes
-    keys, scroll takes target and amount, wait takes seconds. check looks for a
-    label. verify reports pixel changes. force requires explicit approval.
-    Optional gesture for single targets: right, middle, double or triple.
-    expect_label verifies one exact match in expect_region [x,y,w,h] before input.
+    """操作前台应用、菜单、控件、输入或快捷键。click or move by exact target name
+    or current ref. Optional click gesture: right, middle, double or triple. buttons
+    batches 2..12 names on one fixed panel. set_value edits a field; type inserts
+    text at the verified focus. key takes one chord in keys (gesture sequence for separate presses), scroll takes target and amount,
+    wait takes seconds. window guards a title fragment or ref. check looks for
+    a label. Changed controls are fresh observations with usable refs. verify reports
+    pixel changes. expect_label checks an exact label
+    in expect_region [x,y,w,h]. force requires explicit approval.
     """
     global _snapshot, _armed_until
     agent = _get_agent()
     if reason := agent._stop_reason():
         return f"STOPPED: {reason}. Wait for the user's instruction."
-    if _interaction:
-        if _interaction.mouse.held:
-            return "Finish the active gesture with gesture(action='up')."
-        if kind != "wait" or action_json is not None:
-            _interaction.frames.clear()
+    if _interaction and _interaction.mouse.held:
+        return "Finish the active gesture with gesture(action='up')."
     if verify and not agent.view.enabled:
         return "Visual feedback is disabled. Retry without verify."
     if window.strip() and not agent.backend.window_matches(window.strip()):
-        return "NOT EXECUTED: Foreground title does not match. Observe again."
+        return "NOT EXECUTED: Foreground title does not match. Observe again." + _rename_hint(
+            agent, window
+        )
     if gesture and (kind != "click" or buttons is not None or action_json is not None):
         raise ValueError("Use gesture only with a single click target.")
     if buttons is not None:
+        if kind is None:
+            kind = "click"
         if (
             kind != "click"
             or action_json is not None
@@ -261,13 +273,16 @@ def act(
         target = target.strip()
         candidates = ""
         if (kind in TARGETED or kind == "type") and target and not is_ref(target):
-            candidates = _read(agent, query=target, limit=8)
+            candidates = _read(agent, query=target, limit=8, positions=True)
         try:
             action = resolve(_snapshot, kind, target, text, keys, amount, seconds)
             if gesture:
                 action.gesture = gesture
         except ValueError as exc:
-            return f"NOT EXECUTED: {exc}\n{candidates}".strip()
+            context = candidates
+            if not context and is_ref(target) and (_snapshot.elements or _snapshot.targets):
+                context = "Use current refs. Compare nearby labels and control states."
+            return f"NOT EXECUTED: {exc}\n{context}".strip()
 
     if buttons is None:
         actions = [action]
@@ -292,6 +307,12 @@ def act(
             if sum(t["text"].strip() == expect_label.strip() for t in found) != 1:
                 return "NOT EXECUTED: expected label not uniquely present. Check context."
         before = agent.backend.capture() if verify else None
+        expired_frame = ""
+        if _interaction and actions[0].kind != "wait":
+            # A failed lookup produced no input. Keep a valid frame for a visual alternative.
+            expired_frame = getattr(_interaction.frames, "last_id", "")
+            _interaction.frames.clear()
+        focus = tab_focus(agent.backend, actions[0].keys if actions[0].kind == "key" else None)
         for index, action in enumerate(actions):
             record = agent.perform(
                 action,
@@ -303,14 +324,29 @@ def act(
             )
             if not record.ok:
                 if record.error and record.error.startswith("blocked by safety policy"):
-                    return f"BLOCKED by safety policy: {record.error.split(': ', 1)[1]}. Ask for confirmation."
+                    return (
+                        f"BLOCKED by safety policy: {record.error.split(': ', 1)[1]}. "
+                        "Stop this operation, including equivalent clicks. Only if the user "
+                        "explicitly approved this exact action and target may act use force. "
+                        "Otherwise ask for confirmation."
+                    )
                 _snapshot = Observation()
+                if agent._stop_reason():
+                    progress = f" completed={index}/{len(buttons)}." if buttons else ""
+                    return f"STOPPED: {record.error}.{progress} Wait for the user's instruction."
                 if buttons:
                     return (
                         f"PARTIAL: completed={index}/{len(buttons)}. Inspect before continuing. "
                         f"Do not replay completed presses. {record.error}"
                     )
+                if record.failure == "not_executed":
+                    return f"NOT EXECUTED: {record.error}"
+                if record.failure == "unverified":
+                    return f"UNVERIFIED: {record.error}. Inspect the result before any further input. Do not replay."
                 return f"FAILED: {record.error}"
+        origin = None
+        if action.kind in ("set_value", "invoke_element"):
+            origin = next((e for e in _snapshot.elements if e.id == action.element_id), None)
         if action.kind not in ("move", "wait"):
             _snapshot = Observation()
         result = (
@@ -320,6 +356,9 @@ def act(
         )
         if record.feedback:
             result += " " + record.feedback
+        result += tab_feedback(agent.backend, focus, agent._wait)
+        if expired_frame:
+            result += f" Frame {expired_frame} expired after input."
         feedback = action_json is None and kind in ("click", "set_value")
         if before or check.strip() or feedback:
             try:
@@ -335,12 +374,12 @@ def act(
                         result += "\nResult not seen yet. Observe again before retrying."
                 elif feedback:
                     agent._wait(0)
-                    _snapshot, changed = agent.view.changes()
+                    _snapshot, changed = agent.view.changes(origin=origin)
                     if changed:
                         result += "\n" + changed
             except Exception as exc:  # noqa: BLE001 - preserve success even if the check fails
                 result += f"\nCheck unavailable: {exc}. Do not repeat the action blindly."
-        return result
+        return result + _rename_hint(agent, window)
     finally:
         _armed_until = time.monotonic() + 1.35
         if agent.overlay:
@@ -353,12 +392,13 @@ def _arm_cross(agent):
     _arm(agent)
 
 
-def _disarm(agent):
+def _disarm(agent, *, preserve_view=False):
     global _armed_until, _snapshot
-    _snapshot = Observation()
     _armed_until = 0.0
-    if _interaction:
-        _interaction.frames.clear()
+    if not preserve_view:
+        _snapshot = Observation()
+        if _interaction:
+            _interaction.frames.clear()
     if agent.overlay:
         agent.overlay.dismiss(0.35)
 
@@ -385,6 +425,17 @@ if sys.platform == "win32":
     register(mcp, _get_agent, _arm_cross, _disarm, _interaction)
 
 
+def _step_result(record):
+    if record.ok:
+        if record.action.kind == "done":
+            return record.action.result or "done"
+        return record.feedback or "ok"
+    status = {"not_executed": "NOT EXECUTED", "unverified": "UNVERIFIED"}.get(
+        record.failure, "FAILED"
+    )
+    return f"{status}: {record.error}"
+
+
 def run_task(task: str) -> str:
     """Autonomous loop using a separately configured OpenAI-compatible model."""
     global _snapshot, _armed_until
@@ -404,8 +455,7 @@ def run_task(task: str) -> str:
     try:
         records = agent.run(task)
         return "\n".join(
-            f"step {r.step} [{r.observation_source}] {r.action.kind} -> "
-            + ((r.action.result or "ok") if r.ok else f"FAILED: {r.error}")
+            f"step {r.step} [{r.observation_source}] {r.action.kind} -> {_step_result(r)}"
             for r in records
         )
     finally:

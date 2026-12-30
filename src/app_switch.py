@@ -125,6 +125,12 @@ def list_windows(query: str = "") -> str:
                 suggestions
             )
     windows.sort(key=lambda w: rank(w.title, needle))
+    return _window_choices(windows)
+
+
+def _window_choices(windows, *, retain=False):
+    """Publish scoped choices without activating a candidate."""
+    global _refs
     counts = Counter(w.title.casefold() for w in windows)
     refs = {}
     lines = []
@@ -139,7 +145,12 @@ def list_windows(query: str = "") -> str:
                 continue
         refs[ref] = w
         lines.append(f"{ref} [{state}] {' '.join(w.title.split())[:128]}")
-    _refs = refs
+    if retain:
+        handles = {w.hwnd for w in refs.values()}
+        _refs = {ref: w for ref, w in _refs.items() if w.hwnd not in handles}
+        _refs.update(refs)
+    else:
+        _refs = refs
     return f"windows {len(lines)}/{len(windows)}\n" + "\n".join(lines)
 
 
@@ -156,6 +167,58 @@ def refreshed_ref(original: _Window) -> str:
     ref = f"w{next(_ids)}"
     _refs[ref] = w
     return ref
+
+
+def owned_dialog_hint(owner: int, pid: int, hwnd: int) -> str:
+    """Distinguish an owned modal from unrelated focus loss without adopting it."""
+    if not hwnd or hwnd == owner:
+        return ""
+    try:
+        if (
+            win32gui.GetWindow(hwnd, win32con.GW_OWNER) != owner
+            or win32gui.IsWindowEnabled(owner)
+            or not visible_target(hwnd)
+            or _describe(owner).pid != pid
+        ):
+            return ""
+        popup = _describe(hwnd)
+        if popup.pid != pid or not popup.title:
+            return ""
+        ref = next((key for key, candidate in _refs.items() if candidate == popup), None)
+        ref = ref or refreshed_ref(popup)
+        if _refs[ref] != popup or not visible_target(hwnd):
+            return ""
+        return (
+            f" Owned dialog ref={ref} [{' '.join(popup.title.split())[:96]}]."
+            " If expected and authorized, select the dialog explicitly."
+        )
+    except (RuntimeError, *_ERRORS):
+        return ""
+
+
+def changed_title_hint(ref: str) -> str:
+    """Offer a new ref after a rename. Never silently follow the old ref."""
+    old = _refs.get(ref.strip().casefold())
+    if old is None:
+        return ""
+    try:
+        if old.hwnd != win32gui.GetForegroundWindow() or not visible_target(old.hwnd):
+            return ""
+        now = _describe(old.hwnd)
+        if old.title == now.title or (old.pid, old.thread, old.cls) != (
+            now.pid,
+            now.thread,
+            now.cls,
+        ):
+            return ""
+        fresh = refreshed_ref(now)
+        if _refs[fresh] != now or not visible_target(now.hwnd):
+            _refs.pop(fresh, None)
+            return ""
+        title = " ".join(now.title.split())[:128]
+        return f"\nTitle changed in the same window. Current ref={fresh} [{title}]. Verify the document before further input."
+    except (RuntimeError, *_ERRORS):
+        return ""
 
 
 def _same_title(a: str, b: str) -> bool:
@@ -254,12 +317,41 @@ def _process_name(pid):
     return ""
 
 
+def _utility_owner(window: _Window, executables: tuple[str, ...]) -> bool:
+    """A packaged app may own the visible surface inside a shared UWP frame."""
+    owner = _process_name(window.pid)
+    if owner in executables:
+        return True
+    if owner != "applicationframehost.exe" or window.cls != "ApplicationFrameWindow":
+        return False
+
+    surfaces = set()
+
+    def collect(hwnd, _):
+        if (
+            win32gui.IsWindowVisible(hwnd)
+            and win32gui.GetClassName(hwnd) == "Windows.UI.Core.CoreWindow"
+            and win32gui.GetAncestor(hwnd, win32con.GA_ROOT) == window.hwnd
+        ):
+            surfaces.add(win32process.GetWindowThreadProcessId(hwnd)[1])
+
+    try:
+        win32gui.EnumChildWindows(window.hwnd, collect, None)
+        return len(surfaces) == 1 and _process_name(next(iter(surfaces))) in executables
+    except _ERRORS:
+        return False
+
+
+class _LaunchUnverified(RuntimeError):
+    """Launch was dispatched, but no unique window could be selected."""
+
+
 def _utility_window(title, launch):
     if launch not in _UTILITIES:
         raise ValueError("Unknown or existing-session-only application")
     current = _windows()
     exact = [w for w in current if w.title.casefold() == title.casefold()]
-    owned = [w for w in current if _process_name(w.pid) in _UTILITIES[launch]]
+    owned = [w for w in current if _utility_owner(w, _UTILITIES[launch])]
     if exact:
         if len(exact) == 1 and exact[0] in owned:
             return exact[0]
@@ -271,23 +363,28 @@ def _utility_window(title, launch):
             owned[0].title.rsplit(" - ", 1)[-1].casefold(),
         }:
             return owned[0]
-        raise ValueError("App already open. List windows and choose a w-ref.")
+        raise ValueError(
+            "App already open. Check the intended window.\n" + _window_choices(owned, retain=True)
+        )
     _launch(launch)
     seen = {w.hwnd for w in current}
     previous = None
     for _ in range(32):
         time.sleep(0.2)
         created = [
-            w
-            for w in _windows()
-            if w.hwnd not in seen and _process_name(w.pid) in _UTILITIES[launch]
+            w for w in _windows() if w.hwnd not in seen and _utility_owner(w, _UTILITIES[launch])
         ]
         # Localized titles and foreground activation often lag process start.
         # Require a stable unique window from the requested utility executable.
-        if len(created) == 1 and previous == created[0]:
-            return previous
-        previous = created[0] if len(created) == 1 else None
-    raise ValueError("No unique new utility window. List windows before retrying.")
+        if created and previous == created:
+            if len(created) == 1:
+                return created[0]
+            raise _LaunchUnverified(
+                "Launch requested. Multiple windows appeared. Check them before any input.\n"
+                + _window_choices(created, retain=True)
+            )
+        previous = created
+    raise _LaunchUnverified("Launch requested. No stable window yet. Inspect before retrying.")
 
 
 def _tray_entry(auto, label, root):
@@ -383,8 +480,12 @@ def ensure_in_work_area(hwnd):
     clamped = clamp_to_work_area(rect, work)
     if clamped != rect:
         win32gui.SetWindowPos(
-            hwnd, None, clamped[0], clamped[1],
-            clamped[2] - clamped[0], clamped[3] - clamped[1],
+            hwnd,
+            None,
+            clamped[0],
+            clamped[1],
+            clamped[2] - clamped[0],
+            clamped[3] - clamped[1],
             win32con.SWP_NOZORDER | win32con.SWP_NOACTIVATE,
         )
 
@@ -506,7 +607,10 @@ def activate(title: str, launch=None):
         if re.fullmatch(r"w[0-9]+", key):
             w = _lookup(title)
         elif launch:
-            w = _utility_window(title.strip(), launch)
+            try:
+                w = _utility_window(title.strip(), launch)
+            except _LaunchUnverified as exc:
+                return f"UNVERIFIED: {exc}"
         else:
             matches = [w for w in _windows() if _same_title(w.title, key)]
             if not matches:

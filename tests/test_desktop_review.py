@@ -112,3 +112,47 @@ def test_browser_ref_waits_for_title_and_rejects_ambiguity(monkeypatch):
     assert "w42" in asyncio.run(cross_app._browser_ref("Document"))
     assert "unavailable" in asyncio.run(cross_app._browser_ref("Document"))
     api.refreshed_ref.assert_called_once_with(w)
+
+
+def test_reread_offline_only_rendered_rows_without_network_or_stealing_focus(monkeypatch):
+    import src.browser_session as browser
+
+    monkeypatch.setattr(browser, "resolve_public", AsyncMock(side_effect=AssertionError))
+    api = BrowserSession()
+    root = Mock()
+    root.first = root
+    root.count = AsyncMock(return_value=1)
+    root.wait_for = AsyncMock()
+    root.inner_text = AsyncMock(return_value="Current batch\nDetails")
+    rows = Mock()
+    rows.count = AsyncMock(return_value=0)
+    rows.evaluate_all = AsyncMock(return_value=[])
+    root.locator.return_value = rows
+    page = NS(
+        url="about:blank",
+        is_closed=lambda: False,
+        title=AsyncMock(return_value="Board"),
+        locator=Mock(return_value=root),
+        bring_to_front=AsyncMock(),
+    )
+    api._offline = True
+    api._local_page = api.page = page
+    assert "Current batch" in asyncio.run(api.read("", "", "auto", 0, 5))
+    assert "No visible rows" in asyncio.run(api.read("", "", "table", 0, 5))
+    rows.count.return_value = 2
+    rows.evaluate_all.return_value = ["A | 10", "B | 30"]
+    result = asyncio.run(api.read("", "B", "table", 0, 5))
+    assert "A | 10" not in result and "B | 30" in result
+    assert "Offline HTML" in result and not api.visits
+    page.bring_to_front.assert_not_awaited()
+    with pytest.raises(ValueError, match="offline"):
+        asyncio.run(api.read("https://example.org/", "", "auto", 0, 5))
+    page.url = "file:///other.html"
+    with pytest.raises(ValueError, match="No local document"):
+        asyncio.run(api.read("", "", "auto", 0, 5))
+    page.url = "about:blank"
+    api._local_page = None
+    with pytest.raises(ValueError, match="No local document"):
+        asyncio.run(api.read("", "", "auto", 0, 5))
+    asyncio.run(api.close())
+    assert not api._offline and api._local_page is None and api.page is None

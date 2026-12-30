@@ -63,7 +63,7 @@ def render_tree(elements: list[Element], *, include_bounds: bool = True) -> str:
 
 
 def merge_button_labels(elements: list[Element]) -> list[Element]:
-    """Associate a button's visible caption with its actionable owner.
+    """Associate captions with their buttons and fold identical nested edit surfaces.
 
     Some frameworks expose a localized name on the button and its glyph as
     a second text node. Keep the native name untouched for runtime checks.
@@ -72,6 +72,23 @@ def merge_button_labels(elements: list[Element]) -> list[Element]:
     retained = []
     for el in elements:
         parent = by_id.get(el.parent_id)
+        # Some UIA providers expose a field and its nested edit surface
+        # with the same state and rectangle. Keep the actionable parent.
+        if (
+            parent
+            and el.role == parent.role == "EditControl"
+            and el.name
+            and el.name == parent.name
+            and el.enabled == parent.enabled
+            and el.value == parent.value
+            and el.actions == parent.actions
+            and "set_value" in parent.actions
+            and min(el.bounds[2:]) > 0
+            and el.bounds == parent.bounds
+        ):
+            if el.focused:
+                parent.focused = True
+            continue
         if (
             el.role in ("TextControl", "AXStaticText")
             and parent
@@ -102,9 +119,11 @@ def compact_tree(elements: list[Element], *, positions=False) -> str:
         # Always display one exact selector. Concatenating the accessible
         # name with the visible glyph invents a label no control accepts.
         label = el.name
-        if len(el.aliases)==1 and (el.aliases[0].isdecimal() or not label):
+        if len(el.aliases) == 1 and (el.aliases[0].isdecimal() or not label):
             label = el.aliases[0]
         parts = [el.id, role, label]
+        if el.enabled and "set_value" in el.actions:
+            parts.append("(set_value)")
         if el.value:
             parts.append(f'value="{el.value}"')
         if not el.enabled:

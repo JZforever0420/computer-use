@@ -14,7 +14,7 @@ from pathlib import Path
 import objc
 import pyautogui
 
-from ..execution import ExecutionBackend
+from ..execution import ExecutionBackend, TargetUnavailable
 from ..models import Element
 from ..perception import PerceptionBackend
 
@@ -181,7 +181,7 @@ class MacOSBackend(PerceptionBackend, ExecutionBackend):
         try:
             return self._elements[element_id]
         except KeyError:
-            raise KeyError(f"unknown element id {element_id!r}; take a fresh snapshot") from None
+            raise TargetUnavailable(f"Unknown element {element_id!r}. Observe again.") from None
 
     def invoke(self, element_id: str) -> None:
         err = self._as.AXUIElementPerformAction(self._element(element_id), "AXPress")
@@ -199,7 +199,7 @@ class MacOSBackend(PerceptionBackend, ExecutionBackend):
         control = self._element(element_id)
         x, y, w, h = self._bounds(control)
         if min(w, h) <= 0:
-            raise RuntimeError("Control has no clickable bounds")
+            raise TargetUnavailable("Control has no clickable bounds")
         if not (x <= point[0] < x + w and y <= point[1] < y + h):
             return (x + w // 2, y + h // 2)
         err, hit = self._as.AXUIElementCopyElementAtPosition(self._root, *point, None)

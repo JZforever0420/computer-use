@@ -10,6 +10,41 @@ from __future__ import annotations
 import abc
 
 
+def tab_focus(backend, keys):
+    """Snapshot only a standalone Tab or Shift+Tab, never the focused value."""
+    if not hasattr(backend, "focus_token") or not keys:
+        return None
+    if {k.lower() for k in keys} not in ({"tab"}, {"shift", "tab"}):
+        return None
+    try:
+        return backend.focus_token()
+    except (OSError, RuntimeError, LookupError, AttributeError, ValueError):
+        return None
+
+
+def tab_feedback(backend, before, wait) -> str:
+    if before is None:
+        return ""
+    try:
+        wait(0.08)
+        after = backend.focus_token()
+    except InterruptedError:
+        return " STOPPED after dispatch. Wait for user instruction."
+    except (OSError, RuntimeError, LookupError, AttributeError, ValueError):
+        after = None
+    if after is None:
+        return " Focus change unverified. Inspect before typing."
+    if before == after:
+        return (
+            " Keyboard focus unchanged after Tab. Check for a popup or another field before typing."
+        )
+    return " Keyboard focus changed. Verify the destination before typing."
+
+
+class TargetUnavailable(RuntimeError):
+    """The requested target action has not been dispatched. The model may reconsider."""
+
+
 class PointerRequired(RuntimeError):
     """A control has no native invoke pattern. Verify a pointer click instead."""
 

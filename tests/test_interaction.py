@@ -337,3 +337,48 @@ async def test_only_an_owned_active_context_menu_can_receive_escape(
 async def test_dismiss_duration_rejected_before_input(rig, options):
     result = await gesture(rig, points=[[22, 44]], **options)
     assert result.isError and not rig.mouse.calls
+
+
+async def test_sequence_validates_all_chords_and_window_before_input(rig):
+    for args in [
+        {"sequence": ["a"]},
+        {"window": "Board", "sequence": ["1", "alt+f4"]},
+        {"window": "Board", "sequence": ["2"], "keys": ["ctrl"]},
+        {"window": "Board", "sequence": ["2"], "repeat": 2},
+        {"window": "Board", "sequence": list("password")},
+    ]:
+        assert (await gesture(rig, "key", **args)).isError
+    assert not rig.mouse.calls
+    sent = ["2", "2", "tab", "ctrl+a"]
+    assert not (await gesture(rig, "key", sequence=sent, window="Board")).isError
+    assert rig.mouse.calls[0][1]["sequence"] == sent
+
+
+@pytest.mark.parametrize("reason", [None, "stopped by hotkey"])
+async def test_sequence_partial_is_not_a_generic_retry(rig, reason):
+    from src.gestures import SequenceInterrupted
+
+    rig.mouse.run = Mock(side_effect=SequenceInterrupted(1, 3))
+    rig.agent._stop_reason = lambda: reason
+    result = await gesture(rig, "key", sequence=["2", "2", "tab"], window="Board")
+    status = "STOPPED" if reason else "PARTIAL"
+    assert result.content[0].text.startswith(status + ": completed=1/3")
+    assert rig.mouse.run.call_count == 1
+
+
+@pytest.mark.parametrize(
+    ("after", "expected"),
+    [(13, "focus unchanged"), (17, "focus changed"), (None, "unverified")],
+)
+async def test_tab_reports_actual_focus_not_just_key_delivery(rig, after, expected):
+    rig.backend.focus_token = Mock(side_effect=[13, after])
+    res = await gesture(rig, "key", keys=["shift", "tab"], window="Board")
+    assert not res.isError and expected in res.content[0].text
+    assert rig.backend.focus_token.call_count == 2 and len(rig.mouse.calls) == 1
+
+
+async def test_ordinary_keys_do_not_read_focus_or_field_values(rig):
+    rig.backend.focus_token = Mock(side_effect=AssertionError)
+    res = await gesture(rig, "key", keys=["a"], window="Board")
+    assert not res.isError
+    rig.backend.focus_token.assert_not_called()

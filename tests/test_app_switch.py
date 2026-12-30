@@ -356,7 +356,12 @@ def test_clamp_to_work_area_keeps_inside_rect():
 
 def test_clamp_to_work_area_shifts_overflow_back_inside():
     # Window hanging off the right/bottom of the work area keeps its size.
-    assert app.clamp_to_work_area((1400, 800, 2200, 1300), (0, 0, 1536, 912)) == (736, 412, 1536, 912)
+    assert app.clamp_to_work_area((1400, 800, 2200, 1300), (0, 0, 1536, 912)) == (
+        736,
+        412,
+        1536,
+        912,
+    )
     # Window above/left of the work area shifts down/right.
     assert app.clamp_to_work_area((-200, -100, 600, 500), (0, 0, 1536, 912)) == (0, 0, 800, 600)
 
@@ -375,7 +380,9 @@ def test_ensure_in_work_area_moves_offscreen_window(desktop, monkeypatch):
     monkeypatch.setattr(app.win32api, "MonitorFromWindow", lambda h, flag: 42)
     monkeypatch.setattr(app.win32api, "GetMonitorInfo", lambda h: {"Work": (3072, 847, 4992, 1879)})
     app.ensure_in_work_area(1)
-    assert calls == [(1, None, 3092, 979, 1900, 900, app.win32con.SWP_NOZORDER | app.win32con.SWP_NOACTIVATE)]
+    assert calls == [
+        (1, None, 3092, 979, 1900, 900, app.win32con.SWP_NOZORDER | app.win32con.SWP_NOACTIVATE)
+    ]
 
 
 def test_ensure_in_work_area_skips_maximized_and_in_bounds(desktop, monkeypatch):
@@ -391,3 +398,92 @@ def test_ensure_in_work_area_skips_maximized_and_in_bounds(desktop, monkeypatch)
     monkeypatch.setattr(app.win32api, "GetMonitorInfo", lambda h: {"Work": (3072, 847, 4992, 1879)})
     app.ensure_in_work_area(1)
     assert calls == []
+
+
+def test_restored_windows_offer_only_scoped_choices_without_guessing(desktop, monkeypatch):
+    d = desktop
+    other = d.add(10, "Reference")
+    first = app.refreshed_ref(other)
+    monkeypatch.setattr(
+        app, "_process_name", lambda pid: "notepad.exe" if pid in (11, 12) else "other.exe"
+    )
+    launches = []
+
+    def launch(name):
+        launches.append(name)
+        d.add(1, "Document A")
+        d.add(2, "Document B")
+        d.foreground = 1
+
+    monkeypatch.setattr(app, "_launch", launch)
+    text = app.activate("notepad", "notepad")
+    assert text.startswith("UNVERIFIED:") and "windows 2/2" in text
+    assert "Document A" in text and "Document B" in text and "Reference" not in text
+    assert app.find_window(first) == 10 and app.find_window("w2") == 1
+    text = app.activate("notepad", "notepad")
+    assert text.startswith("NOT EXECUTED:") and "windows 2/2" in text
+    assert launches == ["notepad"] and not d.events
+    with pytest.raises(ValueError, match="Stale"):
+        app.find_window("w2")
+
+
+def test_launch_timeout_is_not_a_preflight_failure(desktop, monkeypatch):
+    monkeypatch.setattr(app, "_launch", lambda app: None)
+    assert app.activate("paint", "paint").startswith("UNVERIFIED:")
+    assert not desktop.events
+
+
+@pytest.mark.parametrize("change", ["title", "pid", "thread", "cls", "occluded", "background"])
+def test_rename_only_proposes_new_ref_for_same_visible_identity(desktop, change):
+    w = desktop.add(1, "Draft")
+    desktop.foreground = 1
+    old = app.refreshed_ref(w)
+    changed = replace(w, title="Updated")
+    if change in ("pid", "thread", "cls"):
+        changed = replace(changed, **{change: "Other" if change == "cls" else 42})
+    desktop.windows[1] = changed
+    desktop.occluded = change == "occluded"
+    if change == "background":
+        desktop.foreground = 2
+    text = app.changed_title_hint(old)
+    if change == "title":
+        assert "ref=w2" in text and "Updated" in text and app.find_window("w2") == 1
+    else:
+        assert not text and "w2" not in app._refs
+    with pytest.raises(ValueError, match="Stale"):
+        app.find_window(old)
+    assert not desktop.events
+
+
+@pytest.mark.parametrize(
+    ("children", "ok"), [([], False), ([2], True), ([3], False), ([2, 3], False)]
+)
+def test_packaged_utility_requires_one_visible_owner(desktop, monkeypatch, children, ok):
+    frame = replace(desktop.add(1, "Utility"), cls="ApplicationFrameWindow")
+    names = {frame.pid: "applicationframehost.exe", 2: "utility.exe", 3: "unrelated.exe"}
+    monkeypatch.setattr(app, "_process_name", names.get)
+    gui = app.win32gui
+    gui.EnumChildWindows = lambda h, cb, arg: [cb(child, arg) for child in children]
+    gui.GetClassName = lambda h: "Windows.UI.Core.CoreWindow"
+    gui.GetAncestor = lambda h, flag: 1
+    monkeypatch.setattr(app.win32process, "GetWindowThreadProcessId", lambda h: (0, h))
+    assert app._utility_owner(frame, ("utility.exe",)) is ok
+    desktop.hidden.add(2)
+    assert not app._utility_owner(frame, ("utility.exe",))
+
+
+@pytest.mark.parametrize("case", ["ok", "foreign", "unowned", "enabled", "occluded"])
+def test_only_verified_same_owner_dialog_gets_a_non_activating_hint(desktop, case):
+    owner = desktop.add(1, "Editor")
+    popup = desktop.add(2, "Options", pid=88 if case == "foreign" else owner.pid)
+    desktop.foreground = popup.hwnd
+    desktop.occluded = case == "occluded"
+    app.win32gui.GetWindow = lambda h, how: 0 if case == "unowned" else 1
+    app.win32gui.IsWindowEnabled = lambda h: case == "enabled"
+    hint = app.owned_dialog_hint(owner.hwnd, owner.pid, popup.hwnd)
+    if case == "ok":
+        assert "ref=w1" in hint and app.find_window("w1") == popup.hwnd
+        assert app.owned_dialog_hint(owner.hwnd, owner.pid, popup.hwnd) == hint
+    else:
+        assert not hint and not app._refs
+    assert not desktop.events

@@ -51,7 +51,7 @@ def register(mcp, get_agent, arm, disarm, interaction=None):
     lock = asyncio.Lock()
 
     @asynccontextmanager
-    async def activity(name, caption):
+    async def activity(name, caption, *, read_only=False):
         async with lock:
             agent = get_agent()
             agent._wait(0)
@@ -67,7 +67,10 @@ def register(mcp, get_agent, arm, disarm, interaction=None):
                 info.update(ok=False, error=type(exc).__name__)
                 raise
             finally:
-                disarm(agent)
+                if read_only:
+                    disarm(agent, preserve_view=True)
+                else:
+                    disarm(agent)
                 info["ms"] = round((time.perf_counter() - start) * 1000)
                 agent.output_dir.mkdir(parents=True, exist_ok=True)
                 with (agent.output_dir / "cross-app.jsonl").open("a", encoding="utf8") as f:
@@ -85,7 +88,8 @@ def register(mcp, get_agent, arm, disarm, interaction=None):
         """打开浏览器、查网页或打开离线空白页。Launch a visible private Edge/Chrome window and read a public HTTPS page.
         Default auto keeps table rows together. Use table for data, links for links,
         text for paragraphs. Prefer query on first request. It filters by
-        substrings separated by |. Omit url to re-read. start is zero-based, limit 1..60.
+        substrings separated by |. Omit url and path to re-read the visible page (including
+        offline HTML after a UI change). start is zero-based, limit 1..60.
         local + path=absolute local HTML file opens it offline with scripts and network disabled.
         blank opens an offline about:blank window for local image drops. No URL or network.
         view opens visually without extracting any page contents. Use vision next.
@@ -132,7 +136,7 @@ def register(mcp, get_agent, arm, disarm, interaction=None):
         """Start real desktop Excel, create and save a NEW .xlsx under exports.
         Supply a simple filename, headers and rectangular rows of literal values.
         ISO full dates become dates, strings stay text. For date gaps or subtraction,
-        prefer difference=[left header,right header,new column name]. Supply only the
+        optional difference=[left header,right header,new column name]. Supply only the
         input columns in rows/headers. Excel calculates left minus right in the new
         column. No raw formulas. Visited URLs are cited. Verifies and closes private
         workbook and, by default, this session's dedicated browser. No overwrite.
@@ -172,8 +176,8 @@ def register(mcp, get_agent, arm, disarm, interaction=None):
         Messaging apps must already be running. Never start another copy.
         title can be a w-ref from windows. To launch an absent utility, use its
         short name as both title and launch, e.g. paint. Optional query
-        returns only exact OCR matches (optional absolute region [x,y,w,h]). If focus changes, stop.
-        Use an empty title to release the binding. No text entry. For web use browse.
+        returns only exact OCR matches (optional absolute region [x,y,w,h]). After a focus change verify the intended window before further input.
+        Use an empty title to release the binding. No text entry.
         """
         from .app_switch import activate
 
@@ -232,15 +236,18 @@ def register(mcp, get_agent, arm, disarm, interaction=None):
         other: str = "",
     ) -> str:
         """找窗口、查文字、资源管理器选中文件、并排或还原窗口。Find open windows by title substring (mode=list, query). Other modes require
-        exact title or w-ref. locate(title,query) finds that exact text via background OCR; region
+        exact title or w-ref. list/read/locate keep the current view. locate(title,query)
+        finds exact text via background OCR. region
         [x,y,w,h] in 0..1000 relative to the window. read finds native controls.
         invoke/set_value require unique native controls. reveal(path) shows the file in
         Explorer. arrange(title, other) tiles two windows, restore undoes the layout.
-        For a file drag use drag_file directly, which handles selection and layout."""
+        drag_file can also handle selection and layout for a file drag."""
         from .app_switch import find_window, list_windows
         from .window_probe import locate
 
-        async with activity("windows", "窗口定位") as (agent, info):
+        async with activity(
+            "windows", "窗口定位", read_only=mode in {"list", "read", "locate"}
+        ) as (agent, info):
             info["mode"] = mode
             if mode == "list":
                 return list_windows(query or title)
@@ -325,7 +332,7 @@ def register(mcp, get_agent, arm, disarm, interaction=None):
         Drag a local file from Explorer into a visible app. Opens and selects the
         file, tiles both windows, performs one physical mouse drag and attempts
         layout restoration. path=full local file, title=exact target window title or w-ref.
-        For chats ALWAYS set expect_label to the exact active recipient's header;
+        For a named destination, verify the exact header with expect_label. This is required for chats.
         select_if_needed=true lets this tool open the exact existing sidebar item
         and verify its header locally before dragging. Prefer this to full screenshots.
         Default drop in lower editor for chats, otherwise window center.
@@ -333,7 +340,7 @@ def register(mcp, get_agent, arm, disarm, interaction=None):
         check_only verifies a preview without input. Never retry after release."""
         from .file_drop import drag_file as perform_drop
 
-        async with activity("drag_file", "文件拖放") as (agent, info):
+        async with activity("drag_file", "文件拖放", read_only=check_only) as (agent, info):
             info["check_only"] = check_only
             if not check_only and hasattr(agent, "pointer_guard"):
                 agent.pointer_guard.clear()

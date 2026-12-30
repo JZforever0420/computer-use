@@ -59,8 +59,28 @@ def normalize_keys(keys: list[str]) -> list[str]:
                 raise ValueError("Empty key name")
             names.append(_ALIASES.get(name, name))
     if len(names) != len(set(names)):
-        raise ValueError("Duplicate key in chord. Use repeat for repeated presses.")
+        raise ValueError("Duplicate key in chord. Use repeat or a separate sequence of presses.")
     return names
+
+
+def key_sequence(sequence: list[str]) -> list[list[str]]:
+    """Each step is one chord. Resolve every key before the first press."""
+    if not 1 <= len(sequence) <= 24:
+        raise ValueError("sequence needs 1..24 individual keys or chords")
+    steps = [
+        ["shift", item.lower()] if len(item) == 1 and "A" <= item <= "Z" else normalize_keys([item])
+        for item in sequence
+    ]
+    for chord in steps:
+        if chord[-1] in _MODIFIERS or any(k not in _MODIFIERS for k in chord[:-1]):
+            raise ValueError("Each step needs one key, optionally prefixed by modifiers")
+    return steps
+
+
+class SequenceInterrupted(InterruptedError):
+    def __init__(self, completed: int, total: int):
+        super().__init__(f"completed={completed}/{total}. Inspect the next press before resuming.")
+        self.completed = completed
 
 
 def _absolute(value: int, start: int, size: int) -> int:
@@ -128,6 +148,21 @@ class _WindowsInput:
             self.con.MOUSEEVENTF_MOVE | self.con.MOUSEEVENTF_ABSOLUTE | 0x4000 | 0x2000
         )  # VIRTUALDESK, MOVE_NOCOALESCE
         self._send(self.auto.MouseInput(x, y, 0, flags))
+
+    def expand_step(self, chord: list[str]) -> list[str]:
+        # VkKeyScan maps printable symbols to a base VK plus layout-specific
+        # modifiers. Only infer Shift, never manufacture a system shortcut.
+        key = chord[-1]
+        value = self.mapping.get(key)
+        if len(chord) == 1 and len(key) == 1 and key.isprintable() and value and value >> 8 == 1:
+            bases = [
+                name
+                for name, code in self.mapping.items()
+                if len(name) == 1 and name.isprintable() and code == value & 0xFF
+            ]
+            if len(bases) == 1:
+                return ["shift", bases[0]]
+        return chord
 
     def check_key(self, key: str):
         vk = self.mapping.get(key)
@@ -284,6 +319,7 @@ class Gestures:
         modifiers: list[str] | None = None,
         duration: float = 0,
         repeat: int = 1,
+        sequence: list[str] | None = None,
         direction: str = "down",
         amount: int = 1,
         guard: Guard,
@@ -315,6 +351,7 @@ class Gestures:
                     [tuple(point) for point in points or []],
                     normalize_keys(keys or []),
                     normalize_keys(modifiers or []),
+                    key_sequence(sequence) if sequence is not None else None,
                     duration,
                     repeat,
                     direction,
@@ -344,6 +381,7 @@ class Gestures:
         points,
         keys,
         mods,
+        steps,
         duration,
         repeat,
         direction,
@@ -387,7 +425,17 @@ class Gestures:
         ):
             raise ValueError("scroll needs direction up/down/left/right and amount 1..100")
         keyboard = action in ("key", "hold_key")
-        if keyboard and (not keys or points or set(mods) & set(keys)):
+        if steps:
+            if action != "key" or keys or mods or points or repeat != 1 or duration:
+                raise ValueError(
+                    "Use sequence only with key, without keys, modifiers, repeat or points"
+                )
+            if hasattr(io, "expand_step"):
+                steps = [io.expand_step(chord) for chord in steps]
+            for chord in steps:
+                for name in chord:
+                    io.check_key(name)
+        elif keyboard and (not keys or points or set(mods) & set(keys)):
             raise ValueError("Provide one key chord, no points or duplicate modifiers")
         if action == "hold_key" and duration <= 0:
             raise ValueError("hold_key requires a positive duration")
@@ -398,7 +446,7 @@ class Gestures:
 
         # Do not silently adopt a new pointer position if a guard or
         # path preflight took time and the user moved during that check.
-        if not pending and (not keyboard or action == "hold_key" or repeat > 1):
+        if not pending and (not keyboard or action == "hold_key" or repeat > 1 or steps):
             with self._lock:
                 self._expected = io.position()
 
@@ -469,6 +517,11 @@ class Gestures:
         threshold_index = None
         if action in ("drag", "move", "up") or middle_path:
             seconds = duration or (0.32 if pending or action == "drag" or middle_path else 0)
+            if action == "drag" and len(points) > 2 and not cross_window and not duration:
+                # Bound spacing on long local paths, including long strokes on
+                # scaled desktops. An explicit duration still takes precedence.
+                distance = sum(math.dist(a, b) for a, b in itertools.pairwise(points))
+                seconds = max(seconds, min(distance / 1350, 2.0))
             if cross_window:
                 distance = sum(math.dist(a, b) for a, b in itertools.pairwise(points))
                 # Long virtual desktops need enough MOVE samples to enter
@@ -504,18 +557,28 @@ class Gestures:
                     down("key", k)
 
         if keyboard:
-            for index in range(repeat):
-                check()
-                for k in keys:
-                    down("key", k)
-                if action == "hold_key":
-                    pause(duration)
-                with self._lock:
-                    self._check(epoch)
-                    for _ in keys:
-                        self._up()
-                if index + 1 < repeat:
-                    pause(0.025)
+            series = steps or [keys] * repeat
+            completed = 0
+            try:
+                for chord in series:
+                    check()
+                    for k in chord:
+                        down("key", k)
+                    if action == "hold_key":
+                        pause(duration)
+                    with self._lock:
+                        self._check(epoch)
+                        for _ in chord:
+                            self._up()
+                    completed += 1
+                    if completed < len(series):
+                        pause(0.045 if steps else 0.025)
+            except Exception as exc:
+                if steps:
+                    raise SequenceInterrupted(completed, len(steps)) from exc
+                raise
+            if steps:
+                return f"key sequence completed={completed}/{len(steps)}"
             return f"{action} x{repeat}"
 
         if points and action not in ("move", "up"):
@@ -529,7 +592,7 @@ class Gestures:
             down("button", "middle" if middle_path else "left")
             if action == "down":
                 return f"down @ {self._expected}, automatic release in {self._timeout:g}s"
-            pause(0.11 if cross_window else 0.045)
+            pause(0.11 if cross_window or (action == "drag" and len(points) > 2) else 0.045)
         if action in ("drag", "move", "up") or middle_path:
             # On re-entry after an app switch the cursor may already be over the
             # target. Deliver a real MOVE even if the path has no displacement.

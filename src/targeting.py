@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from math import dist
 
+from .execution import TargetUnavailable
 from .models import Action, Observation, Target
 from .pointer_guard import PointerGuard, pointer_identity
 from .visual import TemplateLocator
@@ -64,12 +65,14 @@ def _visual_point(view, target):
         path = view._icon_path(target.label)
         point = TemplateLocator().find(image, path) if path else None
         if not point:
-            raise RuntimeError("Icon lost or ambiguous. Observe again.")
+            raise TargetUnavailable("Icon lost or ambiguous. Inspect the current UI.")
         return point[0] + origin[0], point[1] + origin[1]
     label = _norm(target.label)
     hits = [h["center"] for h in view.ocr.search(image, origin, label) if _norm(h["text"]) == label]
     if len(hits) != 1:
-        raise RuntimeError("Text target lost or ambiguous. Observe again.")
+        raise TargetUnavailable(
+            "Text target lost or ambiguous. Check context or use another visible control."
+        )
     return hits[0]
 
 
@@ -83,6 +86,7 @@ def point_and_verify(
     overlay=None,
     gesture=None,
     pointer_guard: PointerGuard | None = None,
+    before_press=None,
 ) -> str:
     """Re-read the live target after hover. Never retry the actual click."""
     backend = view.backend
@@ -120,7 +124,7 @@ def point_and_verify(
     for attempt in range(1, 4):
         wait(0)  # recheck stop even when no overlay is configured
         if point in seen:
-            raise RuntimeError("Pointer corrections oscillated. Observe again.")
+            raise TargetUnavailable("Pointer corrections oscillated. No click. Check the layout.")
         seen.add(point)
         if overlay and previous is not None:
             overlay.banner("正在使用电脑  ·  校准")
@@ -164,6 +168,8 @@ def point_and_verify(
             continue
         verify_landing(point, identity)
         if click:
+            if before_press is not None:
+                before_press()
             if gesture in ("right", "middle"):
                 backend.click_current(gesture)
             else:
@@ -185,4 +191,4 @@ def point_and_verify(
                 overlay.ripple(*point)
         method = target.source if target else "position only"
         return f"{method} @ {point}, {attempt} attempt(s)"
-    raise RuntimeError("Target still moving after 3 attempts. No click. Observe again.")
+    raise TargetUnavailable("Target still moving after 3 attempts. No click. Observe again.")
