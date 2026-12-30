@@ -253,11 +253,15 @@ def test_cursor_read_establishes_a_guard_and_never_rebases_dirty_position(monkey
     agent = SimpleNamespace(backend=b, pointer_guard=g, _stop_reason=lambda: None)
     monkeypatch.setattr(server, "_agent", agent)
     monkeypatch.setattr(server, "_get_agent", lambda: agent)
-    monkeypatch.setattr(server, "_interaction", SimpleNamespace(mouse=SimpleNamespace(held=False)))
+    monkeypatch.setattr(
+        server, "_interaction", SimpleNamespace(mouse=SimpleNamespace(held=False), frames=Mock())
+    )
     monkeypatch.setattr(server, "_ensure_listener", Mock())
     assert server.observe(mode="cursor") == f"cursor @ {POINT}"
     assert g.point == POINT
     server._pointer_activity()
     assert "unverified target" in server.observe(mode="cursor")
     assert g.point is None
+    assert g.rejected
+    server._interaction.frames.clear.assert_called_once()
     assert server._ensure_listener.call_count == 2

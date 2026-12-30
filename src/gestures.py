@@ -531,6 +531,11 @@ class Gestures:
                 return f"down @ {self._expected}, automatic release in {self._timeout:g}s"
             pause(0.11 if cross_window else 0.045)
         if action in ("drag", "move", "up") or middle_path:
+            # On re-entry after an app switch the cursor may already be over the
+            # target. Deliver a real MOVE even if the path has no displacement.
+            if action == "move" and not route and not pending and points:
+                check()
+                move(points[-1], refresh=True)
             for i, (point, dt) in enumerate(route):
                 pause(dt)
                 if i == threshold_index:

@@ -201,6 +201,21 @@ class Interaction:
             landing = getattr(agent, "pointer_guard", None)
             anchor = None
             info = {"action": action, "frame": frame, "ok": False}
+
+            def recheck(stage):
+                try:
+                    landing.check(b)
+                except RuntimeError as exc:
+                    info["landing_rejected"] = getattr(exc, "reason", "window_or_unavailable")
+                    info["rejected_at"] = stage
+                    if getattr(exc, "candidate", None) is not None:
+                        info["relocation_hint"] = exc.candidate
+                    if anchor is not None and getattr(exc, "reason", "") == "pointer":
+                        info["observed_point"] = b.position()
+                    if anchor is not None:
+                        info["expected_point"] = anchor
+                    raise
+
             try:
                 agent._wait(0)
                 if dismiss_after is not None and (
@@ -213,8 +228,12 @@ class Interaction:
                     # Rebinding the foreground first can hide a change during inference.
                     anchor = landing.point
                     if anchor is not None:
-                        landing.check(b)
+                        recheck("entry")
                         info["landing_checked"] = True
+                    elif landing.rejected and not frame and action not in ("key", "hold_key"):
+                        raise RuntimeError(
+                            "Previous landing rejected. Move to a newly verified target or use a fresh frame. No input."
+                        )
                     elif (
                         action
                         in (
@@ -302,7 +321,22 @@ class Interaction:
                     origin = menu_origin(b)
                     menu_point = xy[0] if xy else b.position()
                 self.active = True
-                if action == "move" and not was_held and landing is not None:
+                if (
+                    action == "move"
+                    and not was_held
+                    and landing is not None
+                    and not landing.rejected
+                ):
+                    landing.clear()
+                if (
+                    not was_held
+                    and landing is not None
+                    and anchor is None
+                    and frame
+                    and xy
+                    and action != "move"
+                ):
+                    # A valid mapped point from a new image supersedes a rejected landing.
                     landing.clear()
 
                 # The first native guard runs after path validation and before any
@@ -320,14 +354,14 @@ class Interaction:
                     check_window()
                     if pending:
                         pending = False
-                        landing.check(b)
+                        recheck("dispatch")
                         if not press_here:
                             landing.clear()
                         agent._wait(0)
 
                 def before_press():
                     # Only the first button-down: it can itself change the target.
-                    landing.check(b)
+                    recheck("press")
                     info["checked_before_press"] = True
                     landing.clear()
                     agent._wait(0)

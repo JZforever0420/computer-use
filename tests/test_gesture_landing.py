@@ -285,3 +285,17 @@ async def test_no_positional_replay_after_landing_failure(rig):
     assert not rig.b.events
     await land(rig)
     assert not (await rig.call("click")).isError
+
+
+async def test_same_absolute_coordinates_cannot_bypass_failed_guard(rig):
+    await land(rig)
+    rig.b.focus += 1
+    assert (await rig.call("click", points=[HERE])).isError
+    assert not rig.b.events and rig.guard.rejected
+    assert (await rig.call("click", points=[HERE])).isError
+    assert not rig.b.events
+    assert not (await rig.client.call_tool("vision", {})).isError
+    frame = rig.bridge.frames.last_id
+    assert not (await rig.call("click", points=[[121, 101]], frame=frame)).isError
+    assert not rig.guard.rejected
+    assert rig.b.events[-2:] == [("button", "left", True), ("button", "left", False)]

@@ -471,12 +471,9 @@ def find_window_by_visual(needle: str, ocr=None) -> int:
             continue
         try:
             image, (x, y, _r, _b) = window_image(w.hwnd)
-        except Exception:  # noqa: BLE001 - one uncapturable window must not block the rest
-            continue
-        try:
             hits = ocr.search(image, (x, y), wanted)
-        except Exception:  # noqa: BLE001 - OCR failure on one window is not fatal
-            continue
+        except Exception:  # noqa: BLE001 - a single unavailable window must not block discovery
+            hits = ()
         if any("".join(h["text"].casefold().split()) == wanted for h in hits):
             matches.append(w.hwnd)
     if len(matches) != 1:

@@ -94,7 +94,10 @@ def point_and_verify(
         # may return {"window", "hit", "focus"}. Normalize to (native, hit, focus).
         if isinstance(identity, dict):
             return identity.get("window"), identity.get("hit"), identity.get("focus")
-        return identity[1], identity[2], identity[3]
+        if isinstance(identity, tuple) and len(identity) == 4:
+            return identity[1], identity[2], identity[3]
+        # Custom backends may expose only an opaque identity. Fail closed on change.
+        return identity, None, None
 
     def verify_landing(landing, identity, *, tolerate_hit=False):
         current = pointer_identity(backend, landing)
@@ -111,6 +114,7 @@ def point_and_verify(
         wait(0)
         if backend.position() != landing:
             raise RuntimeError("Pointer moved during verification. Stopped without clicking.")
+        return current
 
     previous = None
     for attempt in range(1, 4):
@@ -152,8 +156,9 @@ def point_and_verify(
             # Pin our corrected destination, never the observed cursor.
             pointer_guard.arm(backend, point)
         if correction:
-            verify_landing(point, identity, tolerate_hit=True)
-            previous = point, identity
+            # A verified relocation may change the hit object just once. Pin the
+            # post-lookup identity so a further swap during the overlay cancels it.
+            previous = point, verify_landing(point, identity, tolerate_hit=True)
             anchor = None
             point = expected
             continue

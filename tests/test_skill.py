@@ -186,3 +186,20 @@ def test_identical_nested_menu_and_button_resolve_once():
             select(
                 Observation(elements=[parent, button.model_copy(update=updates)]), "click", "文件"
             )
+
+
+def test_readonly_wait_preserves_frame_for_fresh_zoom_but_not_press(monkeypatch, desktop):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    desktop("form")
+    clear = Mock()
+    monkeypatch.setattr(
+        server,
+        "_interaction",
+        SimpleNamespace(mouse=SimpleNamespace(held=False), frames=SimpleNamespace(clear=clear)),
+    )
+    assert "executed: wait" in call("act", kind="wait", seconds=0)
+    clear.assert_not_called()
+    call("act", kind="set_value", target="标题", text="ok")
+    clear.assert_called_once()

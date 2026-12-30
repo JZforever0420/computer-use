@@ -54,10 +54,11 @@ pointer_identity = _identity
 
 
 def _patch(backend, point):
-    if not hasattr(backend, "capture"):
+    capture = getattr(backend, "capture_landing", None) or getattr(backend, "capture", None)
+    if capture is None:
         return None
     x, y = point
-    image, (left, top) = backend.capture((x - 48, y - 28, 97, 57))
+    image, (left, top) = capture((x - 48, y - 28, 97, 57))
     if image is None:
         return None
     px, py = x - left, y - top
@@ -95,22 +96,110 @@ def _appearance_matches(before, after):
     return np.count_nonzero(delta > 90) < max(18, delta.size // 70)
 
 
+class LandingMismatch(RuntimeError):
+    """A rejected preflight. Never include app content in the audit reason."""
+
+    def __init__(self, reason, message):
+        self.reason = reason
+        super().__init__(message)
+
+
+def _changed_part(old, new):
+    # A WindowsBackend identity is (point, native, hit, focus).
+    if isinstance(old, tuple) and isinstance(new, tuple) and len(old) == len(new) == 4:
+        if old[3] != new[3]:
+            return "focus"
+        a, b = old[1], new[1]
+        if isinstance(a, tuple) and isinstance(b, tuple) and len(a) == len(b) == 12:
+            if a[:8] != b[:8]:
+                return "window"
+            if a[-1] != b[-1]:
+                return "focus"
+        if old[2] != new[2] or (old[1] != new[1] and isinstance(a, tuple)):
+            return "hit"
+    if isinstance(old, dict) and isinstance(new, dict):
+        for key in ("window", "owner", "focus", "hit"):
+            if old.get(key) != new.get(key):
+                return key
+    return "identity"
+
+
+def _unique_relocation(patch, image, origin, old_point):
+    """A high-confidence local hint, never authority to click. Ignore flat or repeated patterns."""
+    import cv2
+
+    needle = cv2.cvtColor(patch.rgb, cv2.COLOR_RGB2GRAY)
+    h, w = needle.shape
+    if w < 32 or h < 24 or image.width < w or image.height < h or needle.std() < 15:
+        return None
+    edges = cv2.Canny(needle, 60, 140)
+    if np.count_nonzero(edges) < 65:
+        return None
+    values = cv2.matchTemplate(np.asarray(image.convert("L")), needle, cv2.TM_CCOEFF_NORMED)
+    _, best, _, (x, y) = cv2.minMaxLoc(values)
+    if best < 0.92:
+        return None
+    candidate = (int(x + origin[0] + patch.offset[0]), int(y + origin[1] + patch.offset[1]))
+    if max(abs(a - b) for a, b in zip(candidate, old_point, strict=True)) < 8:
+        return None
+    values[max(0, y - h // 2) : y + h // 2 + 1, max(0, x - w // 2) : x + w // 2 + 1] = -1
+    if cv2.minMaxLoc(values)[1] > min(0.84, best - 0.08):
+        return None
+    return candidate
+
+
+def _relocate_hint(backend, state):
+    """Search only the original window, and only on target drift, not an input takeover."""
+    capture = getattr(backend, "capture_landing", None)
+    if state.patch is None or not callable(capture):
+        return None
+    x, y = state.point
+    image, origin = capture((x - 1250, y - 750, 2501, 1501))
+    candidate = _unique_relocation(state.patch, image, origin, state.point)
+    if not candidate or tuple(backend.position()) != state.point:
+        return None
+    identity = _identity(backend, candidate)
+    old = state.identity
+    # The Windows token embeds the queried point. A single accessible control
+    # may have moved intact, or a canvas may expose one hit ID everywhere.
+    if (
+        isinstance(old, tuple)
+        and isinstance(identity, tuple)
+        and len(old) == len(identity) == 4
+        and old[0] == state.point
+        and identity[0] == candidate
+    ):
+        identity = (old[0], *identity[1:])
+    if identity != old and _changed_part(old, identity) != "hit":
+        return None
+    return candidate
+
+
 def _sample(backend, point, previous=None, *, use_visual=True):
     try:
         if tuple(backend.position()) != point:
-            raise RuntimeError("Pointer moved. Observe again before clicking.")
+            raise LandingMismatch("pointer", "Pointer moved. No click. Inspect the target again.")
         identity = _identity(backend, point)
         if previous is not None and identity != previous.identity:
-            raise RuntimeError("Window, focused control or pointer target changed. Observe again.")
+            part = _changed_part(previous.identity, identity)
+            raise LandingMismatch(
+                part,
+                f"Window, focused control or pointer target changed ({part}). No click. Inspect again.",
+            )
         patch = _patch(backend, point) if use_visual else None
         if previous is not None and not _appearance_matches(previous.patch, patch):
-            raise RuntimeError("Pointer target appearance changed. Observe again.")
+            raise LandingMismatch(
+                "appearance",
+                "Pointer target appearance changed. No click. Re-locate the target using a fresh view.",
+            )
         if identity != _identity(backend, point):
             raise RuntimeError(
                 "Window, focused control or pointer target changed during verification."
             )
         if tuple(backend.position()) != point:
-            raise RuntimeError("Pointer moved during verification. Observe again.")
+            raise LandingMismatch(
+                "pointer", "Pointer moved during verification. No click. Inspect again."
+            )
         return _State(backend, point, identity, patch)
     except RuntimeError:
         raise
@@ -127,6 +216,13 @@ class PointerGuard:
         self._state: _State | None = None
         self._epoch = 0
         self._intervened = False
+        self._rejected = False
+
+    @property
+    def rejected(self):
+        """An unchecked absolute click must not bypass a failed landing."""
+        with self._lock:
+            return self._rejected
 
     def mark_dirty(self):
         """Record user intervention without storing input content or new coordinates."""
@@ -140,6 +236,7 @@ class PointerGuard:
     def clear(self) -> None:
         with self._lock:
             self._state = None
+            self._rejected = False
             self._epoch += 1
 
     def arm(self, backend, point: Point) -> None:
@@ -160,6 +257,7 @@ class PointerGuard:
             if self._intervened or epoch != self._epoch:
                 raise RuntimeError("Pointer verification cancelled.")
             self._state = state
+            self._rejected = False
 
     def check(self, backend) -> None:
         with self._lock:
@@ -168,18 +266,30 @@ class PointerGuard:
             raise RuntimeError("No verified pointer position. Move or observe again.")
         try:
             if self._intervened:
-                raise RuntimeError(
-                    "Physical input after hover. Inspect the target again. No click."
+                raise LandingMismatch(
+                    "manual", "Physical input after hover. Inspect the target again. No click."
                 )
             if state.backend is not backend:
                 raise RuntimeError("Desktop backend changed. Observe again.")
             _sample(backend, state.point, state, use_visual=self._use_visual)
             if self._intervened:
-                raise RuntimeError("Physical input during verification. No click.")
-        except RuntimeError:
+                raise LandingMismatch("manual", "Physical input during verification. No click.")
+        except RuntimeError as exc:
             with self._lock:
-                if self._state is state:
-                    self._state = None
+                if self._state is not state:
+                    raise
+                self._state = None
+                self._rejected = True
+            if not self._intervened and getattr(exc, "reason", "") in ("hit", "appearance"):
+                try:
+                    hint = _relocate_hint(backend, state)
+                except Exception:  # noqa: BLE001 - a hint must not replace a rejection
+                    hint = None
+                if hint and not self._intervened:
+                    exc.candidate = hint
+                    exc.args = (
+                        f"{exc} Possible match at desktop pixels {hint}. Recheck visually before any new input.",
+                    )
             raise
         with self._lock:
             if self._state is not state:

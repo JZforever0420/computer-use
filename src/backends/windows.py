@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import ctypes
 import itertools
+import re
 import time
 from ctypes import wintypes
 from pathlib import Path
@@ -472,15 +473,28 @@ class WindowsBackend(PerceptionBackend, ExecutionBackend):
         from ..matching import fold
 
         hwnd = win32gui.GetForegroundWindow()
+        if re.fullmatch(r"w[0-9]+",label.strip(),re.IGNORECASE):
+            from ..app_switch import find_window
+            try:
+                return find_window(label)==hwnd and hwnd==win32gui.GetForegroundWindow()
+            except (ValueError, OSError, win32gui.error):
+                return False
         needle = fold(label)
         return bool(hwnd and needle and needle in fold(win32gui.GetWindowText(hwnd)))
 
+    def capture_landing(self, region):
+        """Private local comparison: same compositor pixels as vision, without cursor or overlay."""
+        return self._capture_window(region, "read")
+
     def capture_visual(self, region=None):
         """Prefer one compositor frame with no cursor or occluding app pixels."""
+        return self._capture_window(region, "image")
+
+    def _capture_window(self, region, access):
         from ..window_probe import window_image
 
         hwnd = self._foreground()
-        self.check_access("image", hwnd)
+        self.check_access(access, hwnd)
         if not hwnd or self._foreground() != hwnd:
             raise RuntimeError("Window changed. No screenshot taken.")
         image, (x, y, right, bottom) = window_image(hwnd)

@@ -746,3 +746,20 @@ def test_failed_landing_verification_does_not_press_and_releases_modifiers(rig, 
     with pytest.raises((RuntimeError, InterruptedError)):
         run("right_click", modifiers=["ctrl"], guard=guard, before_press=verify)
     assert io.events == [("key", "ctrl", True), ("key", "ctrl", False)]
+
+
+def test_explicit_move_to_same_pixel_refreshes_hover_without_a_click(rig):
+    _, io, run = rig
+    point = io.position()
+    run("move", points=[point])
+    assert io.events == [("move", point)]
+
+
+def test_no_refresh_move_while_a_drag_is_held(rig):
+    _, io, run = rig
+    point = io.position()
+    run("down", points=[point])
+    io.events.clear()
+    run("move", points=[point])
+    assert not io.events
+    run("up")

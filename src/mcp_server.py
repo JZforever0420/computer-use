@@ -150,7 +150,7 @@ def observe(
                 agent.backend.check_foreground()
                 landing.arm(agent.backend, point)
         except RuntimeError:
-            landing.clear()
+            _interaction.frames.clear()
             return (
                 f"cursor @ {agent.backend.position()} (unverified target; inspect before pressing)"
             )
@@ -226,7 +226,8 @@ def act(
     if _interaction:
         if _interaction.mouse.held:
             return "Finish the active gesture with gesture(action='up')."
-        _interaction.frames.clear()
+        if kind != "wait" or action_json is not None:
+            _interaction.frames.clear()
     if verify and not agent.view.enabled:
         return "Visual feedback is disabled. Retry without verify."
     if window.strip() and not agent.backend.window_matches(window.strip()):
