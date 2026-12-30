@@ -18,7 +18,7 @@ dependencies = [
     # Local visual fallback: OCR text localization + template matching
     "rapidocr-onnxruntime>=1.4.4",
     "rapidfuzz>=3.0",
-    "opencv-python>=4.8",  # also required by RapidOCR, avoid two cv2 packages
+    "opencv-python>=4.8,<5",  # 5.1.0.95 ships no importable cv2 module
     "winrt-Windows.Media.Ocr; sys_platform == 'win32'",
     "winrt-Windows.Foundation; sys_platform == 'win32'",
     "winrt-Windows.Foundation.Collections; sys_platform == 'win32'",

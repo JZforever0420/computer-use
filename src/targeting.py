@@ -89,8 +89,24 @@ def point_and_verify(
     seen = set()
     anchor = pointer_guard.point if click and pointer_guard is not None else None
 
-    def verify_landing(landing, identity):
-        if identity != pointer_identity(backend, landing):
+    def _components(identity):
+        # Real backends return (point, native, hit, focus); test doubles
+        # may return {"window", "hit", "focus"}. Normalize to (native, hit, focus).
+        if isinstance(identity, dict):
+            return identity.get("window"), identity.get("hit"), identity.get("focus")
+        return identity[1], identity[2], identity[3]
+
+    def verify_landing(landing, identity, *, tolerate_hit=False):
+        current = pointer_identity(backend, landing)
+        if tolerate_hit and identity is not None and current is not None:
+            # The target may legitimately have moved during the re-read;
+            # only the hit control is expected to differ. Window, native
+            # hit test and keyboard focus must still be unchanged.
+            native, _, focus = _components(identity)
+            cur_native, _, cur_focus = _components(current)
+            if native != cur_native or focus != cur_focus:
+                raise RuntimeError("Window or focus changed during verification. No click.")
+        elif identity != current:
             raise RuntimeError("Window, focus or hit target changed during verification. No click.")
         wait(0)
         if backend.position() != landing:
@@ -135,12 +151,13 @@ def point_and_verify(
         if not click and not correction and pointer_guard is not None:
             # Pin our corrected destination, never the observed cursor.
             pointer_guard.arm(backend, point)
-        verify_landing(point, identity)
         if correction:
+            verify_landing(point, identity, tolerate_hit=True)
             previous = point, identity
             anchor = None
             point = expected
             continue
+        verify_landing(point, identity)
         if click:
             if gesture in ("right", "middle"):
                 backend.click_current(gesture)
