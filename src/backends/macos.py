@@ -232,6 +232,8 @@ class MacOSBackend(PerceptionBackend, ExecutionBackend):
         pyautogui.typewrite(text, interval=0.01)
 
     def press(self, keys: list[str]) -> None:
+        if isinstance(keys, str):
+            raise TypeError("press expects a list of key names, e.g. ['enter']; got a bare string")
         if len(keys) == 1:
             pyautogui.press(keys[0])
         else:

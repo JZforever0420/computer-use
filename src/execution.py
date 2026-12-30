@@ -35,7 +35,11 @@ class ExecutionBackend(abc.ABC):
 
     @abc.abstractmethod
     def press(self, keys: list[str]) -> None:
-        """Press a key combination, e.g. ["ctrl", "l"] or ["enter"]."""
+        """Press a key combination, e.g. ["ctrl", "l"] or ["enter"].
+
+        Always pass a list, never a bare string: iterating a string yields
+        its characters, which would type them as separate keys.
+        """
 
     @abc.abstractmethod
     def scroll(self, x: int, y: int, amount: int) -> None:

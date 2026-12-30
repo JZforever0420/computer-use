@@ -661,6 +661,8 @@ class WindowsBackend(PerceptionBackend, ExecutionBackend):
         return self._readback(control, text, replace=False, before=before)
 
     def press(self, keys: list[str]) -> None:
+        if isinstance(keys, str):
+            raise TypeError("press expects a list of key names, e.g. ['enter']; got a bare string")
         if not all(pyautogui.isValidKey(k) for k in keys):
             raise ValueError("Unknown keyboard key. No keys pressed.")
         if len(keys) == 1:
