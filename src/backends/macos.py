@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import itertools
+import math
 import time
 from dataclasses import dataclass
 from functools import cached_property
@@ -103,6 +104,8 @@ class MacOSBackend(PerceptionBackend, ExecutionBackend):
         # Switching apps must not forget the identity of an earlier document.
         self._bindings: dict[tuple[str, str | None], _WindowBinding] = {}
         self._last_titles: dict[str, str | None] = {}
+        # Original point and last confirmed bounds, scoped to the selected document.
+        self._positions: dict[tuple[str, str | None], tuple[tuple[int, int], tuple[int, ...]]] = {}
         self._observed_focus = None
         self._field_sizes: dict[str, int] = {}
         self._selections: dict[str, tuple[int, int]] = {}
@@ -391,6 +394,55 @@ class MacOSBackend(PerceptionBackend, ExecutionBackend):
                 return False
         return True
 
+    def _running_hint(self, query, title):
+        """Read only an unambiguous running app match. Never activate a guessed target."""
+        from AppKit import NSWorkspace
+
+        key = query.strip().casefold()
+        if len(key) < 2 or len(key) > 200 or not key.isprintable():
+            return ""
+        names, prefixes = [], []
+        for app in NSWorkspace.sharedWorkspace().runningApplications():
+            if app.isTerminated() or app.activationPolicy() != 0:
+                continue
+            name = str(app.localizedName() or "")
+            bundle = str(app.bundleIdentifier() or "")
+            if not bundle or not bundle.isprintable():
+                continue
+            if key in (name.casefold(), bundle.casefold()):
+                names.append(app)
+            elif key.count(".") >= 2 and bundle.casefold().startswith(key + "."):
+                prefixes.append(app)
+        candidates = names or prefixes
+        if len(candidates) != 1:
+            return ""
+        candidate = candidates[0]
+        hint = f" Running candidate only: bundle_id={candidate.bundleIdentifier()!r}."
+        if not title.strip():
+            return hint
+        # Do not enumerate the titles of other documents in the reply.
+        api = self._as
+        app = api.AXUIElementCreateApplication(candidate.processIdentifier())
+        titles = []
+        for window in self._attr(app, api.kAXWindowsAttribute) or ():
+            if self._attr(window, api.kAXRoleAttribute) != "AXWindow":
+                continue
+            name = self._attr(window, api.kAXTitleAttribute)
+            if (name and len(name) <= 240 and name.isprintable()
+                    and name.casefold().startswith(title.strip().casefold())):
+                titles.append(name)
+        if len(titles) == 1:
+            hint += f" Matching title={titles[0]!r}."
+        return hint
+
+    def _selection_error(self, reason, bundle_id, title):
+        try:
+            hint = self._running_hint(bundle_id, title)
+        except (ImportError, AttributeError, RuntimeError, TypeError, ValueError, OSError):
+            hint = ""
+        return TargetUnavailable(reason + hint + " Check with switch_app using the exact "
+                                 "running app name or ID. Do not use shell commands.")
+
     def _select_running_window(self, bundle_id, title, *, original=None):
         from AppKit import NSRunningApplication
 
@@ -399,7 +451,8 @@ class MacOSBackend(PerceptionBackend, ExecutionBackend):
         if len(apps) != 1 or apps[0].isTerminated():
             if original:
                 raise TargetUnavailable("Original application unavailable. No replacement launched.")
-            raise TargetUnavailable("Expected one running application with this bundle ID.")
+            raise self._selection_error("Expected one running application with this bundle ID.",
+                                        bundle_id, title)
         running = apps[0]
         pid = running.processIdentifier()
         if pid <= 0 or running.bundleIdentifier() != bundle_id:
@@ -422,7 +475,8 @@ class MacOSBackend(PerceptionBackend, ExecutionBackend):
                 "Confirm the intended document before selecting a new target."
             )
         if len(matches) != 1:
-            raise TargetUnavailable("Need one matching window. Specify its exact full title.")
+            raise self._selection_error("Need one matching window. Specify its exact full title.",
+                                        bundle_id, title)
         window = matches[0]
         surface = self._surface(window, pid)
         if surface is None or (
@@ -475,6 +529,7 @@ class MacOSBackend(PerceptionBackend, ExecutionBackend):
             self._binding = None
             self._bindings.clear()
             self._last_titles.clear()
+            self._positions.clear()
             return "Released the selected window. Observe again before input."
         if not bundle_id.strip() or (title and not title.strip()):
             raise TargetUnavailable("Provide a bundle ID and, optionally, a full window title.")
@@ -561,6 +616,127 @@ class MacOSBackend(PerceptionBackend, ExecutionBackend):
             return f"{prefix}Active window {bundle_id} / {expected!r}.{detail} Observe to verify focus."
         raise TargetUnavailable("Could not verify the foreground window. No input sent.")
 
+    @staticmethod
+    def _position_limits(parent, surface):
+        """Allowed parent origins in AX points, including any overhanging sheet."""
+        from AppKit import NSScreen
+
+        x, y, w, h = parent
+        sx, sy, sw, sh = surface
+        if min(w, h, sw, sh) <= 0:
+            raise TargetUnavailable("Cannot verify window dimensions.")
+        screens = NSScreen.screens()
+        if not screens:
+            raise TargetUnavailable("No display available.")
+        # AX counts down from the primary display's top. AppKit counts up from its bottom.
+        height = screens[0].frame().size.height
+        cx, cy = x + w / 2, height - (y + h / 2)
+        matches = []
+        for screen in screens:
+            f = screen.frame()
+            if (f.origin.x <= cx < f.origin.x + f.size.width
+                    and f.origin.y <= cy < f.origin.y + f.size.height):
+                matches.append(screen)
+        if len(matches) != 1:
+            raise TargetUnavailable("Cannot determine a unique display for this window.")
+        f = matches[0].visibleFrame()
+        left = math.ceil(f.origin.x) + max(0, x - sx)
+        top = math.ceil(height - f.origin.y - f.size.height) + max(0, y - sy)
+        right = math.floor(f.origin.x + f.size.width) - max(w, sx + sw - x)
+        bottom = math.floor(height - f.origin.y) - max(h, sy + sh - y)
+        if left > right or top > bottom:
+            raise TargetUnavailable("Window does not fit in this display's work area.")
+        return left, top, right, bottom
+
+    def reposition(self, direction: str, *, bundle_id: str = "", title: str = "") -> str:
+        """Move only a selected, frontmost document. Never drag, activate, or touch its cover."""
+        binding, surface, observed = self._binding, self._window, self._observed_focus
+        self.invalidate_observation()
+        self._check_stop()
+        if direction not in ("left", "right", "center", "restore"):
+            raise TargetUnavailable("Choose left, right, center or restore.")
+        if not isinstance(binding, _WindowBinding) or surface is None:
+            raise TargetUnavailable("Select the original window with switch_app before moving it.")
+        if (bundle_id and bundle_id != binding.bundle_id) or (title and title != binding.title):
+            raise TargetUnavailable("Requested app or title does not match the selected window.")
+        from AppKit import NSEvent
+
+        api, parent = self._as, binding.window
+        key = binding.bundle_id, binding.title
+        mouse = NSEvent.mouseLocation()
+        focus = self.focus_token()
+        if observed is not None and observed != focus:
+            raise TargetUnavailable("Focus changed since observation. Inspect the current window.")
+
+        def verify():
+            self._check_stop()
+            if self._binding is not binding or self._window != surface:
+                raise WindowBindingLost("Window selection changed.")
+            self._select_running_window(binding.bundle_id, binding.title, original=binding)
+            self.check_foreground()
+            if (self._focused_app() != binding.app or self.focus_token() != focus
+                    or self._attr(parent, "AXFullScreen", strict=True)):
+                raise WindowBindingLost("Foreground app, focus or window mode changed.")
+            if NSEvent.pressedMouseButtons() or NSEvent.mouseLocation() != mouse:
+                raise InterruptedError("Pointer activity during window adjustment.")
+            self._check_stop()
+
+        verify()
+        before = self._bounds(parent)
+        sheet = self._bounds(surface) if surface != parent else before
+        x, y, w, h = before
+        limits = self._position_limits(before, sheet)
+        left, top, right, bottom = limits
+        saved = self._positions.get(key)
+        if direction == "restore":
+            if saved is None or saved[1] != before:
+                raise TargetUnavailable("No matching saved position, or the window moved externally.")
+            point = saved[0]
+            if not (left <= point[0] <= right and top <= point[1] <= bottom):
+                raise TargetUnavailable("Original position is outside the current work area.")
+        elif direction == "center":
+            point = (left + right) // 2, (top + bottom) // 2
+        else:
+            point = left if direction == "left" else right, min(max(y, top), bottom)
+        if point == (x, y):
+            raise TargetUnavailable("Window already at this position. No move.")
+        if not self._writable(parent, "AXPosition"):
+            raise TargetUnavailable("This window cannot be repositioned.")
+        value = api.AXValueCreate(api.kAXValueCGPointType, point)
+        if value is None or self._position_limits(before, sheet) != limits:
+            raise TargetUnavailable("Display layout or target position unavailable.")
+        if self._bounds(parent) != before or (surface != parent and self._bounds(surface) != sheet):
+            raise TargetUnavailable("Window moved during verification. Observe again.")
+        verify()
+        # Even a timeout can mean the move went through. Only trust actual readback.
+        origin = saved[0] if saved and saved[1] == before else (x, y)
+        after = (*point, w, h)
+        err = api.AXUIElementSetAttributeValue(parent, "AXPosition", value)
+        if err == api.kAXErrorAPIDisabled:
+            raise PermissionError(_AX_DENIED)
+        if err and err != api.kAXErrorCannotComplete:
+            raise WindowBindingLost("App rejected the move. Inspect the window before continuing.")
+        # Only read back. Never resend AXPosition or click on behalf of the model.
+        expected_sheet = (sheet[0] + point[0] - x, sheet[1] + point[1] - y, *sheet[2:])
+        stable = False
+        for delay in (0, .04, .08, .12, .16, .25):
+            self._pause(delay)
+            try:
+                verify()
+            except (WindowBindingLost, TargetUnavailable) as exc:
+                raise WindowBindingLost("Selection changed after move request. Inspect again.") from exc
+            matched = self._bounds(parent) == after and (
+                surface == parent or self._bounds(surface) == expected_sheet
+            )
+            if stable and matched:
+                if point == origin:
+                    self._positions.pop(key, None)
+                else:
+                    self._positions[key] = origin, after
+                return f"Repositioned original window to {point}. Observe again before input."
+            stable = matched
+        raise WindowBindingLost("Window move requested but not verified. Inspect before continuing.")
+
     def focus_token(self):
         app = self._focused_app()
         return self._attr(app, self._as.kAXFocusedUIElementAttribute) if app else None
@@ -600,6 +776,51 @@ class MacOSBackend(PerceptionBackend, ExecutionBackend):
         self._check_unbound_sheet(current)
         self._window = current
 
+    overlay_pid = None
+
+    @staticmethod
+    def _visible_layers(windows, pid):
+        from ..overlay import OVERLAY_TITLE
+
+        # CG returns front-to-back order. Keep *every* other occluder, including
+        # windows with a similar name or at a higher level than the indicator.
+        return [
+            item["kCGWindowNumber"] for item in windows
+            if not (item.get("kCGWindowOwnerPID") == pid
+                    and item.get("kCGWindowName") == OVERLAY_TITLE)
+        ]
+
+    def _without_overlay(self, rect):
+        """Capture the same bounded desktop area without our own animated sprites."""
+        if self.overlay_pid is None or not (pid := self.overlay_pid()):
+            return None
+        from io import BytesIO
+
+        import Quartz as q
+        from AppKit import NSBitmapImageFileTypePNG, NSBitmapImageRep
+        from PIL import Image
+
+        if not hasattr(q, "CGWindowListCreateImageFromArray"):
+            return None
+        windows = q.CGWindowListCopyWindowInfo(q.kCGWindowListOptionOnScreenOnly, 0) or []
+        layers = self._visible_layers(windows, pid)
+        if not layers or len(windows) == len(layers):
+            return None
+        shot = q.CGWindowListCreateImageFromArray(
+            rect, layers, q.kCGWindowImageBoundsIgnoreFraming | q.kCGWindowImageNominalResolution,
+        )
+        if shot is None:
+            return None
+        rep = NSBitmapImageRep.alloc().initWithCGImage_(shot)
+        data = rep.representationUsingType_properties_(NSBitmapImageFileTypePNG, {})
+        if not data:
+            return None
+        with Image.open(BytesIO(bytes(data))) as image:
+            # Empty/partial output must not be treated as an unobstructed view.
+            if image.size != rect[1] or image.convert("RGBA").getchannel("A").getextrema()[0] < 255:
+                return None
+            return image.convert("RGB")
+
     def capture(self, region=None):
         from PIL import ImageGrab
 
@@ -617,7 +838,12 @@ class MacOSBackend(PerceptionBackend, ExecutionBackend):
             x, y, r, b = max(x, rx), max(y, ry), min(r, rx + rw), min(b, ry + rh)
         if r <= x or b <= y:
             raise ValueError("No visible window area in this region")
-        image = ImageGrab.grab(bbox=(x, y, r, b)).convert("RGB")
+        try:
+            image = self._without_overlay(((x, y), (r - x, b - y)))
+        except (OSError, RuntimeError, TypeError, ValueError, KeyError, self._objc_error):
+            image = None
+        if image is None:
+            image = ImageGrab.grab(bbox=(x, y, r, b)).convert("RGB")
         self.check_foreground()
         if bounds != self._bounds(self._window):
             raise RuntimeError("Window moved during capture. Observe again.")
@@ -660,6 +886,8 @@ class MacOSBackend(PerceptionBackend, ExecutionBackend):
         # Hit-test even without animation. An AXPress could otherwise reach
         # through an unrelated non-activating window covering the target.
         x, y, w, h = self._bounds(control)
+        if self._elements[element_id][1] == "AXMenuItem" and min(w, h) <= 0:
+            raise TargetUnavailable("No visible menu item to check.")
         if min(w, h) > 0:
             center = x + w // 2, y + h // 2
             if self.control_point(element_id, center) != center:
@@ -734,18 +962,21 @@ class MacOSBackend(PerceptionBackend, ExecutionBackend):
 
     def capture_landing(self, region):
         """Check only the hit window's local patch, without our click-through halo."""
+        self.check_foreground()
+        if not self._as.CGPreflightScreenCaptureAccess():
+            raise PermissionError("Screen Recording is required to compare a hover.")
+        x, y, w, h = region
+        point = x + w // 2, y + h // 2
+        hit = self._hit(point)
+        if self._attr(hit, "AXRole") == "AXMenuItem" and self._attr(hit, "AXWindow") is None:
+            # The document-only image omits the native popup above it.
+            return self.capture(region)
         from io import BytesIO
 
         import Quartz as q
         from AppKit import NSBitmapImageFileTypePNG, NSBitmapImageRep
         from PIL import Image
 
-        self.check_foreground()
-        if not self._as.CGPreflightScreenCaptureAccess():
-            raise PermissionError("Screen Recording is required to compare a hover.")
-        x, y, w, h = region
-        point = x + w // 2, y + h // 2
-        self._hit(point)
         bounds = self._bounds(self._window)
         # An MCP process may not have an NSApplication. In that case
         # NSWindow.windowNumberAtPoint can return zero even for a valid hit.
@@ -783,6 +1014,74 @@ class MacOSBackend(PerceptionBackend, ExecutionBackend):
             raise RuntimeError("Window moved or was covered while verifying hover.")
         return patch, (x, y)
 
+    def _popup_item(self, item, point):
+        """Electron exposes a web select twice: focused proxies in the document,
+        and a detached native menu directly in the window's AXChildren. Only
+        accept a live hit when both representations identify the same choices.
+        """
+        binding = self._binding
+        if not isinstance(binding, _WindowBinding) or self._window != binding.window:
+            return False
+
+        def attr(node, name):
+            return self._attr(node, name, strict=True) if node is not None else None
+
+        def owns(node, role):
+            return (node is not None and self._as.AXUIElementGetPid(node, None) == (0, binding.pid)
+                    and attr(node, "AXRole") == role)
+
+        if not owns(item, "AXMenuItem") or not self._enabled(item):
+            return False
+        menu = attr(item, "AXParent")
+        if not owns(menu, "AXMenu"):
+            return False
+        for node in (item, menu):
+            if attr(node, "AXWindow") is not None:
+                return False
+            # Electron returns kAXErrorFailure for this one missing backlink.
+            # Never accept a contradictory owner or an unresponsive AX server.
+            status, owner = self._as.AXUIElementCopyAttributeValue(node, "AXTopLevelUIElement", None)
+            if owner is not None or status not in (
+                0, self._as.kAXErrorNoValue, self._as.kAXErrorAttributeUnsupported,
+                self._as.kAXErrorFailure,
+            ):
+                return False
+        direct = attr(binding.window, "AXChildren") or []
+        if [e for e in direct if attr(e, "AXRole") == "AXMenu"] != [menu]:
+            return False
+        focus = self.focus_token()
+        if not owns(focus, "AXMenuItem"):
+            return False
+        proxy = attr(focus, "AXParent")
+        button = attr(proxy, "AXParent")
+        if (not owns(proxy, "AXMenu") or not owns(button, "AXPopUpButton")
+                or not attr(button, "AXExpanded") or not self._enabled(button)
+                or proxy not in (attr(button, "AXChildren") or [])
+                or any(attr(e, "AXWindow") != binding.window for e in (focus, proxy, button))):
+            return False
+        items = attr(menu, "AXChildren") or []
+        options = attr(proxy, "AXChildren") or []
+        if (item not in items or focus not in options or len(items) != len(options)
+                or not 1 <= len(items) <= 200):
+            return False
+        # Compare *all* options, in order. The popup may have moved since lookup.
+        if not all(
+            owns(a, "AXMenuItem") and owns(b, "AXMenuItem")
+            and attr(a, "AXParent") == menu and attr(b, "AXParent") == proxy
+            and attr(a, "AXTitle") and attr(a, "AXTitle") == attr(b, "AXValue")
+            for a, b in zip(items, options)
+        ):
+            return False
+        x, y = point
+        for e in (item, menu, binding.window):
+            l, t, w, h = self._bounds(e)
+            if not (l <= x < l + w and t <= y < t + h):
+                return False
+        l, t, w, h = self._bounds(button)
+        mx, my, mw, mh = self._bounds(menu)
+        return (min(w, h) > 0 and l < mx + mw and l + w > mx
+                and t <= my + mh and t + h >= my and self.focus_token() == focus)
+
     def _hit(self, point):
         err, hit = self._as.AXUIElementCopyElementAtPosition(self._root, *point, None)
         if err == self._as.kAXErrorCannotComplete:
@@ -801,6 +1100,7 @@ class MacOSBackend(PerceptionBackend, ExecutionBackend):
             hit != self._window
             and self._attr(hit, self._as.kAXWindowAttribute) != self._window
             and self._attr(hit, self._as.kAXTopLevelUIElementAttribute) != self._window
+            and not self._popup_item(hit, point)
         ):
             raise RuntimeError("Target is outside the foreground window or covered.")
         return hit
@@ -892,6 +1192,102 @@ class MacOSBackend(PerceptionBackend, ExecutionBackend):
         if self.position() != point:
             raise RuntimeError("Pointer moved. No click.")
         self._gui.click(button=button)
+
+    def drag_current(self, end, *, verify):
+        """One left drag in the selected document. Never carry a press across MCP calls."""
+        from AppKit import NSEvent
+
+        api, binding = self._as, self._binding
+        if not isinstance(binding, _WindowBinding) or self._window != binding.window:
+            raise TargetUnavailable("Select a document with switch_app before dragging.")
+
+        def event(kind, point):
+            ev = api.CGEventCreateMouseEvent(None, kind, point, api.kCGMouseButtonLeft)
+            if ev is None:
+                raise RuntimeError("Could not construct mouse event.")
+            api.CGEventSetFlags(ev, 0)
+            return ev
+
+        def check_point(point):
+            x, y, w, h = bounds
+            if not (x <= point[0] < x + w and y <= point[1] < y + h):
+                raise RuntimeError("Drag leaves the selected window.")
+            hit = self._hit(point)
+            if (hit != binding.window and self._attr(hit, "AXWindow") != binding.window
+                    and self._attr(hit, "AXTopLevelUIElement") != binding.window):
+                raise RuntimeError("Drag path crosses a separate popup.")
+
+        def guard(previous, point, holding):
+            self._check_stop()
+            # A press can focus the canvas and change the element under it.
+            # Keep checking the document, geometry and actual hit window.
+            self.check_foreground()
+            if (self._binding is not binding or self._window != binding.window
+                    or self._bounds(binding.window) != bounds):
+                raise RuntimeError("Drag window changed.")
+            if not holding and self.focus_token() != focus:
+                raise RuntimeError("Focus changed before drag.")
+            check_point(point)
+            self._gui.failSafeCheck()
+            buttons = NSEvent.pressedMouseButtons()
+            if buttons & ~(1 if holding else 0) or self.position() != previous:
+                raise InterruptedError("Pointer activity during drag.")
+            self._check_stop()
+
+        try:
+            self._check_stop()
+            start, bounds = self.position(), self._bounds(binding.window)
+            focus = self.focus_token()
+            end = tuple(end)
+            if max(abs(a - b) for a, b in zip(start, end, strict=True)) < 6:
+                raise TargetUnavailable("Drag too short to distinguish from a click.")
+            path = list(trajectory(start, end, bounds))
+            guard(start, start, False)
+            for _, point in path:
+                self._check_stop()
+                check_point(point)
+            # Reserve a release even if event creation later fails mid-gesture.
+            up = event(api.kCGEventLeftMouseUp, start)
+            verify()
+            check_point(end)
+            guard(start, start, False)
+            down = event(api.kCGEventLeftMouseDown, start)
+        except InterruptedError:
+            raise
+        except Exception as exc:
+            raise TargetUnavailable(f"{exc} No drag started.") from exc
+
+        previous = start
+        try:
+            try:
+                api.CGEventPost(api.kCGHIDEventTap, down)
+                self._pause(0.045)
+                began = time.monotonic()
+                for elapsed, point in path:
+                    # Allow WindowServer to publish each move even on a slow AX server.
+                    self._pause(max(0.01, began + elapsed - time.monotonic()))
+                    guard(previous, point, True)
+                    move = event(api.kCGEventLeftMouseDragged, point)
+                    api.CGEventPost(api.kCGHIDEventTap, move)
+                    previous = point
+                self._pause(0.045)
+                guard(previous, end, True)
+            finally:
+                # Never drag back to the planned destination on interruption.
+                release_at = previous
+                try:
+                    release_at = self.position()
+                finally:
+                    try:
+                        api.CGEventSetLocation(up, release_at)
+                        api.CGEventSetTimestamp(up, time.monotonic_ns())
+                    finally:
+                        api.CGEventPost(api.kCGHIDEventTap, up)
+        except Exception as exc:
+            failure = InterruptedError if isinstance(exc, InterruptedError) else RuntimeError
+            raise failure(
+                f"Drag may be partial. Inspect the original window. Do not replay. {exc}"
+            ) from exc
 
     def click(self, x: int, y: int) -> None:
         self.move_to(x, y)
@@ -1052,6 +1448,17 @@ class MacOSBackend(PerceptionBackend, ExecutionBackend):
             raise RuntimeError("Field readback unchanged. Insertion unverified.")
         raise RuntimeError("Field readback mismatch after insertion.")
 
+    def _in_web_area(self, control):
+        # Chromium may advertise writable AXSelectedText and accept a write
+        # without moving the caret. Choose input transport before any edit.
+        for _ in range(24):
+            if control is None or control == self._window:
+                break
+            if self._attr(control, "AXRole") == "AXWebArea":
+                return True
+            control = self._attr(control, "AXParent")
+        return False
+
     def type_text(self, text: str, element_id: str | None = None) -> str:
         control = self._element(element_id) if element_id else self.focus_token()
         if (
@@ -1082,7 +1489,7 @@ class MacOSBackend(PerceptionBackend, ExecutionBackend):
             and self._focus_in_window(control, window)
         )
         selected = self._as.kAXSelectedTextAttribute
-        native = self._writable(control, selected)
+        native = self._writable(control, selected) and not self._in_web_area(control)
         steps = typing_steps(text, paced=self.paced, native=native)
         completed = 0
         dispatching = False
@@ -1188,7 +1595,10 @@ class MacOSBackend(PerceptionBackend, ExecutionBackend):
     def require_key_focus(self):
         """An MCP key must refer to a stable focus from a real observation."""
         if self._observed_focus is None or self.focus_token() != self._observed_focus:
-            raise TargetUnavailable("Keyboard focus needs a fresh observation.")
+            raise TargetUnavailable(
+                "Keyboard focus needs a fresh observation. No key sent. "
+                "Call observe(mode='tree') after vision and verify focus."
+            )
         self.check_foreground()
 
     def press(self, keys: list[str]) -> None:
@@ -1268,13 +1678,19 @@ class MacOSBackend(PerceptionBackend, ExecutionBackend):
 
     def scroll(self, x: int, y: int, amount: int, *, verify=None) -> None:
         point = x, y
-        identity = self.pointer_identity(point)
-        if verify:
-            verify()
-        self.move_to(x, y)
-        if verify:
-            verify()
-        if self.pointer_identity(point) != identity or self.position() != point:
-            raise TargetUnavailable("Pointer, target or focus changed. No scroll.")
-        self._check_stop()
+        try:
+            identity = self.pointer_identity(point)
+            if verify:
+                verify()
+            self.move_to(x, y)
+            if verify:
+                verify()
+            if self.pointer_identity(point) != identity or self.position() != point:
+                raise TargetUnavailable("Pointer, target or focus changed. No scroll.")
+            self._check_stop()
+        except (InterruptedError, TargetUnavailable):
+            raise
+        except RuntimeError as exc:
+            raise TargetUnavailable(f"{exc} No scroll sent.") from exc
+        # An error from the actual wheel event is ambiguous. Never replay it.
         self._gui.scroll(-amount)
