@@ -334,8 +334,8 @@ def _plan_buttons(agent, labels):
     return actions
 
 
-def _mac_next_frame(agent, previous, window, result):
-    """Feedback only. Input already succeeded, even if the image cannot be returned."""
+def _mac_next_frame(agent, previous, window, result, *, hover=None):
+    """Return evidence for the next decision. Never issue or replay input."""
     from .vision_frames import check_window
 
     backend = agent.backend
@@ -347,6 +347,9 @@ def _mac_next_frame(agent, previous, window, result):
         check_window(backend, previous.identity)
         if window and not backend.window_matches(window):
             raise RuntimeError("Window title changed")
+        if hover is not None:
+            hover.check_hover_view(backend)
+            agent._wait(0)
 
     try:
         agent._wait(0.12)
@@ -359,10 +362,17 @@ def _mac_next_frame(agent, previous, window, result):
                 or current.size != previous.size):
             raise RuntimeError("Frame changed")
         guard()
+        if hover is not None:
+            info += (" Inspect both endpoints and any handles revealed on hover. "
+                     "Decide again from this image.")
         info += " Use observe(mode='tree') before keyboard shortcuts to confirm focus."
         return [result + "\n" + info, Image(data=data, format="png")]
     except Exception as exc:
         _mac_frames.clear()
+        if hover is not None:
+            if isinstance(exc, InterruptedError) or agent._stop_reason():
+                return "STOPPED: wait for user instruction."
+            return _mac_replan(agent, result, window, refresh=False)
         advice = ("STOPPED: wait for user instruction."
                   if isinstance(exc, InterruptedError) or agent._stop_reason()
                   else "Inspect the original window before continuing.")
@@ -394,7 +404,7 @@ def act(
     control_name: _FrameArg = "",
 ) -> _ActResult:
     """Computer Use 操作电脑、点击、输入、滚动、等待或按快捷键。click or move by exact target name
-    or current ref. Optional click gesture: right, middle, double or triple. buttons
+    or current ref. Only named/ref clicks accept right, middle, double or triple. buttons
     batches 2..12 names on one fixed panel. On Mac prefer target=exact button
     name. Among multiple named buttons, a click by ref requires control_name
     copied from the intended button. For typing use type at verified focus.
@@ -406,7 +416,8 @@ def act(
     inspect vision and pass kind=click or move, frame, point=[x,y] in the latest
     image's pixels and a target description. For a same-window Mac drag use
     kind=drag, frame, point=[x,y], end_point=[x,y] and target describing both
-    endpoints. One gesture per frame. Inspect the result before continuing.
+    endpoints. For single clicks on frames omit gesture and next_frame.
+    One gesture per frame. Inspect the result before continuing.
     REPLAN means reconsider using fresh evidence,
     not a request for manual approval. Do not replay an uncertain action.
     set_value replaces the whole field in one operation. For key, verify focus,
@@ -414,7 +425,9 @@ def act(
     scroll takes target and amount. On Mac a frame point on the visible pane
     also works for scroll, with positive amount down, negative up.
     For Mac frame drag or scroll, next_frame=true returns a fresh usable frame
-    of the same area with the result. Inspect that image before the next action.
+    of the same area with the result. A refused drag may include a new hover
+    view for REPLAN. Inspect the result. A line touching a shape does not
+    prove it is attached.
     wait takes seconds. window guards a title
     fragment or ref. check looks for a label. Changed controls are fresh
     observations with usable refs. verify reports
@@ -618,6 +631,15 @@ def act(
                         f"Do not replay completed presses. {record.error}"
                     )
                 if record.failure == "not_executed":
+                    # The same control tree can represent a canvas, a node and
+                    # its connection handle. Return the requested image when a
+                    # pre-press check refused a drag, never on partial dispatch.
+                    if previous_frame is not None and action.kind == "drag":
+                        return _mac_next_frame(
+                            agent, previous_frame, window.strip(),
+                            f"NOT EXECUTED: {record.error} REPLAN: no drag started.",
+                            hover=frame_target,
+                        )
                     return _mac_replan(agent, f"NOT EXECUTED: {record.error}", window)
                 if record.failure == "unverified":
                     return _mac_replan(

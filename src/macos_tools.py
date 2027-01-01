@@ -13,7 +13,7 @@ from pydantic import StrictBool
 from .backends.macos import WindowBindingLost
 from .execution import TargetUnavailable
 from .models import Action, Observation
-from .pointer_guard import _appearance_matches, _patch, pointer_identity
+from .pointer_guard import _appearance_matches, _changed_part, _patch, pointer_identity
 from .perception import compact_tree, merge_button_labels
 from .vision_frames import VisionFrames, check_window
 
@@ -186,16 +186,38 @@ class _FramePoint:
     patch: object
     labels: tuple
     destination: _FramePoint | None = None
+    endpoint: str = "Target"
     source = "frame"
 
     def verify(self, backend, point):
         check_window(backend, self.window)
-        if point != self.center or pointer_identity(backend, point) != self.identity:
-            raise TargetUnavailable("Window, focus or hit changed during hover. No press.")
-        if backend.point_labels(point) != self.labels:
-            raise TargetUnavailable("Control labels changed during hover. No press.")
-        if not _appearance_matches(self.patch, _patch(backend, point)):
-            raise TargetUnavailable("Image changed during hover. No press. Inspect a new frame.")
+        reason = None
+        if point != self.center:
+            reason = "coordinates"
+        elif (current := pointer_identity(backend, point)) != self.identity:
+            reason = _changed_part(self.identity, current)
+        elif backend.point_labels(point) != self.labels:
+            reason = "control labels"
+        elif not _appearance_matches(self.patch, _patch(backend, point)):
+            reason = "appearance"
+        if reason:
+            raise TargetUnavailable(f"{self.endpoint} {reason} changed during hover. No press.")
+
+    def check_hover_view(self, backend):
+        """Allow a new observation of a revealed handle, never authorize the press."""
+        if self.destination is None or backend.position() != self.center:
+            raise TargetUnavailable("Pointer moved before feedback.")
+        for item in (self, self.destination):
+            # pointer_identity checks occlusion. A changed hit within the same
+            # focused canvas is precisely what the model needs to see.
+            now = pointer_identity(backend, item.center)
+            if (not isinstance(now, dict) or not isinstance(item.identity, dict)
+                    or now.get("hit") is None
+                    or any(k not in now or k not in item.identity or now[k] != item.identity[k]
+                           for k in ("window", "focus"))):
+                raise TargetUnavailable("Window or focus changed before feedback.")
+        if backend.position() != self.center:
+            raise TargetUnavailable("Pointer moved during feedback.")
 
 
 def frame_action(agent, frames, frame, point, kind, description, end_point=None, amount=0):
@@ -213,14 +235,31 @@ def frame_action(agent, frames, frame, point, kind, description, end_point=None,
     if len(set(centers)) != len(raw):
         raise ValueError("Choose two distinct points for a drag.")
     targets = []
-    for center in centers:
+    if kind == "drag":
+        focus = getattr(backend, "focus_token", lambda: None)
+        original_focus, cursor = focus(), backend.position()
+    for i, center in enumerate(centers):
+        endpoint = ("Drag start", "Drag destination")[i] if kind == "drag" else "Target"
+        if kind == "drag":
+            # Switching between nearby points in an Electron canvas can briefly
+            # return the previous AX group. First query each point for its labels,
+            # then let accessibility update before collecting the identity to pin.
+            check_window(backend, state.identity)
+            initial_labels = backend.point_labels(center)
+            agent._wait(0.04)
         identity = pointer_identity(backend, center)
         # A harmless description must not obscure a dangerous native label at either end.
         labels = backend.point_labels(center)
+        if kind == "drag":
+            if labels != initial_labels:
+                raise TargetUnavailable(f"{endpoint} labels changed during lookup.")
+            if backend.position() != cursor or focus() != original_focus:
+                raise TargetUnavailable("Pointer or focus changed during drag lookup.")
         patch = _patch(backend, center)
         if patch is None or not state.tiles:
             raise TargetUnavailable("Cannot verify this image point.")
-        targets.append(_FramePoint(" ".join(labels), center, state.identity, identity, patch, labels))
+        targets.append(_FramePoint(" ".join(labels), center, state.identity, identity,
+                                   patch, labels, endpoint=endpoint))
     image, origin = backend.capture(state.bounds)
     check_window(backend, state.identity)
     if (*origin, *image.size) != state.bounds:
@@ -229,10 +268,12 @@ def frame_action(agent, frames, frame, point, kind, description, end_point=None,
         x, y = item.center
         current = _tiles(image, (x - origin[0], y - origin[1]))
         if not current or any(state.tiles.get(k) != v for k, v in current.items()):
-            raise TargetUnavailable("Point changed since the image. Inspect a new frame.")
+            raise TargetUnavailable(f"{item.endpoint} changed since the image. Inspect a new frame.")
         if pointer_identity(backend, item.center) != item.identity:
-            raise TargetUnavailable("Pointer target changed before motion.")
+            raise TargetUnavailable(f"{item.endpoint} identity changed before motion.")
     frames._current(backend, frame)
+    if kind == "drag" and (backend.position() != cursor or focus() != original_focus):
+        raise TargetUnavailable("Pointer or focus changed during drag lookup.")
     label = " ".join([description, *(item.label for item in targets)]).strip()
     start = replace(targets[0], label=label, destination=targets[1] if kind == "drag" else None)
     return Action(kind=kind, x=start.center[0], y=start.center[1], amount=amount), start
