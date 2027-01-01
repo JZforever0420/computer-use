@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import sys
 from unittest.mock import patch
 
 import httpx
@@ -44,6 +45,41 @@ def test_shared_skill_and_flat_schema():
     assert INSTRUCTIONS and server.mcp.instructions == INSTRUCTIONS
     assert {"kind", "target", "check"} <= fields.keys()
     assert "action_json" not in fields
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows MCP registration")
+def test_windows_tool_descriptions_only_advertise_registered_parameters():
+    tools = {tool.name: tool for tool in asyncio.run(server.mcp.list_tools())}
+    act = tools["act"]
+    schema = act.inputSchema["properties"]
+    assert "gesture" in tools and "sequence" in tools["gesture"].inputSchema["properties"]
+    assert "gesture" in act.description and "buttons" in act.description
+    assert "desktop pixels" in tools["observe"].description
+    assert "macOS" not in tools["observe"].description
+    assert "Mac" not in act.description and 'kind="batch"' in act.description
+    for name in ("next_frame", "frame", "point", "end_point", "steps"):
+        assert name in schema and name in act.description
+    assert "control_name" not in schema
+    assert {"drag", "batch"} <= set(schema["kind"]["anyOf"][0]["enum"])
+    assert act.outputSchema is None
+    assert "next_frame" in tools["gesture"].inputSchema["properties"]
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows MCP registration")
+@pytest.mark.parametrize(
+    "extra",
+    [
+        {"point": [20, 30]},
+        {"control_name": "导出"},
+        {"next_frame": True},
+        {"steps": [{"kind": "click", "point": [1, 2], "target": "Example"}]},
+    ],
+)
+def test_incomplete_image_arguments_never_dispatch_windows_input(desktop, extra):
+    d = desktop("button")
+    result = call("act", kind="click", target="导出", **extra)
+    assert "NOT EXECUTED" in result and "Windows" in result
+    assert not d.events and not d.captures
 
 
 def test_direct_fill_and_submit_no_pixel_capture(desktop):

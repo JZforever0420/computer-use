@@ -34,6 +34,64 @@ def test_pixels_report_absolute_bounds_and_detect_color_changes_without_ocr():
     )
 
 
+@pytest.mark.parametrize("state", ["focused", "lost", "moved", "duplicate"])
+def test_editor_focus_refresh_uses_only_the_matching_fresh_ref(state):
+    field = Element(
+        id="e1",
+        role="EditControl",
+        name="Caption",
+        value="private content",
+        bounds=(5, 6, 240, 32),
+        actions=["invoke", "set_value"],
+    )
+    scene = [field]
+    view = EdgeView(SimpleNamespace(observe=lambda: Observation(elements=scene)))
+    view.read("tree")
+    fresh = field.model_copy(update={"id": "e2", "focused": state != "lost"})
+    if state == "moved":
+        fresh.bounds = (31, 12, 240, 32)
+    scene[:] = [fresh]
+    if state == "duplicate":
+        scene.append(fresh.model_copy(update={"id": "e3"}))
+    obs, result = view.changes(origin=field)
+    if state == "focused":
+        assert "e2 Edit Caption" in result and "(focused)" in result
+        assert "private content" not in result and "e1" not in result
+        assert obs.elements == [fresh]
+    elif state == "duplicate":
+        # Adding a field also triggers the general form-change feedback.
+        # Retain both candidates without promoting one to an exact match.
+        from src.skill import select
+
+        assert [e.id for e in obs.elements] == ["e2", "e3"]
+        assert "private content" not in result
+        with pytest.raises(ValueError, match="Multiple"):
+            select(obs, "type", "Caption")
+    else:
+        assert not obs.elements and not result
+
+
+def test_identically_placed_windows_do_not_share_pixels_or_control_history():
+    image = Image.new("RGB", (100, 75), "white")
+    backend = SimpleNamespace(
+        observation_window=(1, 22),
+        capture=lambda region: (image.copy(), (0, 0)),
+        observe=lambda: Observation(elements=[Element(id="e1", role="ButtonControl", name="OK")]),
+    )
+    view = EdgeView(backend)
+    assert "baseline" in view.read("pixels")[1]
+    assert "unchanged" in view.read("pixels")[1]
+    view.read("tree")
+    assert "Same labels" in view.read("tree")[1]
+    backend.observation_window = (2, 22)
+    assert "Same labels" not in view.read("tree")[1]
+    assert "baseline" in view.read("pixels")[1]
+    view.read("tree")
+    backend.observation_window = (2, 33)
+    assert view.changes()[1] == ""
+    assert view.previous is None
+
+
 def test_saved_icon_is_local_no_ocr_and_no_arbitrary_path(tmp_path):
     icon = Image.new("RGB", (20, 16), "white")
     ImageDraw.Draw(icon).polygon([(10, 1), (1, 12), (18, 14)], fill="black")

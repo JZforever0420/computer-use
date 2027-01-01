@@ -327,6 +327,7 @@ class Gestures:
         cross_window: bool = False,
         before_drop: Guard | None = None,
         before_press: Guard | None = None,
+        check_click: Callable[[Point, int], None] | None = None,
     ) -> str:
         """Perform one gesture. Caller-provided guard and wait must check the stop signal."""
         with self._busy:
@@ -361,6 +362,7 @@ class Gestures:
                     cross_window,
                     before_drop,
                     before_press,
+                    check_click,
                 )
                 with self._lock:
                     if action == "down" or (action == "move" and pending):
@@ -391,6 +393,7 @@ class Gestures:
         cross_window,
         before_drop,
         before_press,
+        check_click,
     ):
         io = self._io
         if action not in (*_CLICKS, "key", "hold_key", "drag", "down", "up", "move", "scroll"):
@@ -656,9 +659,16 @@ class Gestures:
         elif action in _CLICKS:
             button, count = _CLICKS[action]
             for index in range(count):
-                if index:
-                    pause(0.055)
-                down("button", button)
+                try:
+                    if index:
+                        pause(0.055)
+                    if check_click is not None:
+                        check_click(self._expected, index)
+                    down("button", button)
+                except (RuntimeError, OSError, ValueError) as exc:
+                    if check_click is not None and index:
+                        raise SequenceInterrupted(index, count) from exc
+                    raise
                 if action == "middle_click" and duration:
                     pause(duration)
                 with self._lock:

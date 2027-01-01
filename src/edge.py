@@ -93,9 +93,14 @@ class EdgeView:
 
     def reset_window(self):
         """Forget previous pixels and control comparisons without recycling refs."""
+        self._window = getattr(self.backend, "observation_window", None)
         self.previous = None
         self._before = None
         self._last_evidence = None
+
+    def _sync_window(self):
+        if self._window != getattr(self.backend, "observation_window", None):
+            self.reset_window()
 
     @staticmethod
     def _state(elements):
@@ -106,6 +111,7 @@ class EdgeView:
     def changes(self, *, origin=None) -> tuple[Observation, str]:
         """A short, tree-only postcondition on the same foreground window."""
         empty = Observation()
+        self._sync_window()
         if self._before is None:
             return empty, ""
         if hasattr(self.backend, "check_foreground"):
@@ -151,11 +157,14 @@ class EdgeView:
                 or (parent and e.parent_id == parent and e.id != source_id)
             )
         ]
-        # A click in a Mac editor expires its old ref even when labels did
-        # not change. Return the newly focused control without its contents.
-        if origin and origin.role in {"AXTextField", "AXTextArea"}:
+        # Clicking into an editor expires its ref even when the labels
+        # did not change. Keep only fresh focus evidence, never field text.
+        if origin and origin.role in {"AXTextField", "AXTextArea", "EditControl"}:
             matches = [
-                e for e in elements if e.focused and e.enabled
+                e
+                for e in elements
+                if e.focused
+                and e.enabled
                 and (e.role, e.name, e.bounds) == (origin.role, origin.name, origin.bounds)
             ]
             if len(matches) == 1:
@@ -294,6 +303,7 @@ class EdgeView:
             return Observation(source="visual"), f"cursor @ {self.backend.position()}"
         if mode in ("auto", "tree"):
             obs = self.backend.observe()
+            self._sync_window()
             obs.elements = merge_button_labels(obs.elements)
             self._before = self._state(obs.elements)
             items = list(obs.elements)
@@ -387,6 +397,7 @@ class EdgeView:
             return visual, "No saved icon template. Use auto for text or provide a known icon name."
         if hasattr(self.backend, "remember_window"):
             self.backend.remember_window()
+        self._sync_window()
         image, origin = self.backend.capture(region)
         if mode == "pixels":
             frame = image, origin

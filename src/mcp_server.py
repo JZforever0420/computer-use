@@ -8,6 +8,7 @@ import threading
 import time
 from contextlib import contextmanager
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Literal
 
 from mcp.server.fastmcp import FastMCP, Image
@@ -35,12 +36,34 @@ class _FrameStep(BaseModel, extra="forbid"):
     end_point: list[StrictInt] | None = Field(default=None, min_length=2, max_length=2)
 
 
-_StepsArg = list[_FrameStep] | None if sys.platform == "darwin" else SkipJsonSchema[list[_FrameStep] | None]
-_KindArg = Literal[Kind, "drag", "batch"] if sys.platform == "darwin" else Kind
-_FrameArg = str if sys.platform == "darwin" else SkipJsonSchema[str]
-_PointArg = list[StrictInt] | None if sys.platform == "darwin" else SkipJsonSchema[list[StrictInt] | None]
-_NextFrameArg = StrictBool if sys.platform == "darwin" else SkipJsonSchema[StrictBool]
-_ActResult = str | list[str | Image] if sys.platform == "darwin" else str
+_IMAGE_ACTIONS = sys.platform in ("darwin", "win32")
+_StepsArg = list[_FrameStep] | None if _IMAGE_ACTIONS else SkipJsonSchema[list[_FrameStep] | None]
+_KindArg = Literal[Kind, "drag", "batch"] if _IMAGE_ACTIONS else Kind
+_FrameArg = str if _IMAGE_ACTIONS else SkipJsonSchema[str]
+_ControlNameArg = str if sys.platform == "darwin" else SkipJsonSchema[str]
+_PointArg = list[StrictInt] | None if _IMAGE_ACTIONS else SkipJsonSchema[list[StrictInt] | None]
+_NextFrameArg = StrictBool if _IMAGE_ACTIONS else SkipJsonSchema[StrictBool]
+_ActResult = str | list[str | Image] if _IMAGE_ACTIONS else str
+# FastMCP publishes the function docstring even for arguments hidden by
+# SkipJsonSchema. Advertise only operations available to the active host.
+_WINDOWS_ACT = """Computer Use 操作电脑、点击、输入、滚动、等待或按快捷键。click or move by
+exact target name or current ref. For a named click, gesture can be right,
+middle, double or triple. buttons batches 2..12 names on one fixed panel.
+For 2..6 independent visible clicks or drags prefer ONE kind="batch", frame and
+steps=[{kind,point:[x,y],target:"description",end_point:[x,y] for drag only}].
+Use the latest full window vision. A batch returns one new image. Inspect it.
+No submit, sensitive actions, dialogs or dependent steps. On partial progress
+reassess only what remains. Single click, move, drag or scroll also accept
+frame, point, target and end_point for drag. Use next_frame=true with frame
+for visual feedback, including after key/type. Reuse the new image and ID.
+For multi-point paths, modifiers or key sequences use gesture.
+Pass the entire intended text once. Local typing preserves grapheme clusters.
+After interruption, check READBACK and only type the confirmed missing suffix.
+set_value replaces a field. type inserts text at verified focus. key takes one
+chord in keys. scroll takes target and amount. wait takes seconds.
+window guards a title fragment or ref. check looks for a label. Changed controls
+and observed are fresh refs. verify reports pixel changes. expect_label checks
+an exact label in expect_region [x,y,w,h]. force requires explicit approval."""
 _MAC_VISUAL = ("REPLAN: local matches are hints. Inspect the intended window with vision "
                "and reason over the image. For a clear target use its latest frame, "
                "point=[x,y] in image pixels and target description with act. "
@@ -77,6 +100,8 @@ def _get_agent() -> Agent:
         backend = create_backend()
         if sys.platform == "darwin":
             backend.paced = cfg.macos_pacing
+        elif sys.platform == "win32":
+            backend.paced = cfg.windows_pacing
         if hasattr(backend, "set_permissions"):
             backend.set_permissions(_config.safety)
         view = EdgeView(
@@ -107,7 +132,11 @@ def _pointer_activity():
 
 
 def _takeover():
-    if _interaction and (_interaction.active or _interaction.mouse.watching):
+    if _interaction and (
+        _interaction.active
+        or _interaction.mouse.watching
+        or (_agent and getattr(_agent.backend, "typing", False))
+    ):
         _stop_event.set()
 
 
@@ -134,7 +163,28 @@ def _arm(agent):
         agent.overlay.start()
         if sys.platform == "darwin":
             agent.backend.overlay_pid = agent.overlay.worker_pid
+    if sys.platform == "win32" and agent.overlay and hasattr(agent.overlay, "activity"):
+        agent.overlay.activity("操作", busy=True)
     _armed_until = float("inf")
+
+
+def _windows_idle(agent, *, end=False, held=False):
+    global _armed_until
+    if end or _stop_event.is_set():
+        _armed_until = 0.0
+        if agent.overlay:
+            agent.overlay.dismiss()
+    elif agent.overlay and hasattr(agent.overlay, "activity"):
+        from .overlay_windows import ACTIVITY_TIMEOUT
+
+        _armed_until = time.monotonic() + ACTIVITY_TIMEOUT
+        agent.overlay.activity("拖动中" if held else "等待模型")
+        if _stop_event.is_set():
+            agent.overlay.dismiss()
+    else:
+        _armed_until = time.monotonic() + (30 if held else 1.35)
+        if agent.overlay:
+            agent.overlay.dismiss(1.35)
 
 
 def _mac_finish(agent):
@@ -165,7 +215,7 @@ def _mac_idle(agent):
 def _mac_reading(agent, label):
     """Only extend an existing interaction. A standalone read needs no hotkey."""
     global _armed_until
-    if sys.platform != "darwin" or not agent.overlay:
+    if not agent.overlay or not hasattr(agent.overlay, "activity"):
         yield
         return
     _armed_until = float("inf")
@@ -173,7 +223,10 @@ def _mac_reading(agent, label):
         agent.overlay.activity(label, busy=True)
         yield
     finally:
-        _mac_idle(agent)
+        if sys.platform == "darwin":
+            _mac_idle(agent)
+        else:
+            _windows_idle(agent)
 
 
 def _rename_hint(agent, window: str) -> str:
@@ -200,6 +253,9 @@ def _read(agent, mode="auto", query="", limit=None, region=None, *, positions=Fa
                     text += "\nLocal matches are hints. If uncertain, inspect vision before acting."
                 if _snapshot.elements:
                     text = with_progress(agent.backend, text)
+        elif sys.platform == "win32" and hasattr(agent.backend, "typing_progress"):
+            if progress := agent.backend.typing_progress():
+                text += "\n" + progress
         return text
     except (RuntimeError, OSError, ImportError, ValueError) as exc:
         if sys.platform != "darwin":
@@ -256,7 +312,23 @@ def _mac_replan(agent, message, window="", *, refresh=True):
             "Never replay uncertain input.")
 
 
-@mcp.tool()
+_OBSERVE_UNITS = (
+    "desktop coordinates (points on macOS)" if sys.platform == "darwin" else "desktop pixels"
+)
+
+
+@mcp.tool(
+    description=(
+        "Computer Use 操作电脑、查看桌面、控件、屏幕文字和图标。auto uses controls or local vision. "
+        "tree shows native controls. ocr reads visible text. both gives controls and OCR "
+        "with positions for comparing rows. When current refs already suffice, act on them. "
+        "Query filters both sources, | separates up to 16 alternatives. "
+        "limit 1..200 per source (both defaults to at most 12 each). "
+        f"region=[x,y,w,h] in {_OBSERVE_UNITS}. positions adds bounds. icon uses a saved template. "
+        "pixels compares regions. cursor checks the current pointer. window guards the "
+        "foreground title or ref. Resume only at user request."
+    )
+)
 def observe(
     query: str = "",
     mode: Mode = "auto",
@@ -266,15 +338,6 @@ def observe(
     positions: bool = False,
     window: str = "",
 ) -> str:
-    """Computer Use 操作电脑、查看桌面、控件、屏幕文字和图标。auto uses controls or local vision.
-    tree shows native controls. ocr reads visible text. both gives controls and
-    OCR with positions in one view, useful for matching rows or interpreting an
-    unfamiliar UI. When current refs already suffice, act on them. Query filters both sources; | separates up to 16 alternatives.
-    limit 1..200 per source (both defaults to at most 12 each). region=[x,y,w,h]
-    in desktop coordinates (points on macOS). positions adds bounds. icon uses a saved template.
-    pixels compares regions. cursor checks the current pointer. window guards the
-    foreground title or ref. Resume only at user request.
-    """
     if resume:
         _stop_event.clear()
         if sys.platform == "darwin":
@@ -505,7 +568,10 @@ def _mac_batch(agent, frame, steps, window):
         _mac_idle(agent)
 
 
-@mcp.tool(structured_output=False if sys.platform == "darwin" else None)
+@mcp.tool(
+    description=_WINDOWS_ACT if sys.platform == "win32" else None,
+    structured_output=False if _IMAGE_ACTIONS else None,
+)
 def act(
     action_json: SkipJsonSchema[Action | str | None] = None,
     force: bool = False,
@@ -527,7 +593,7 @@ def act(
     point: _PointArg = None,
     end_point: _PointArg = None,
     next_frame: _NextFrameArg = False,
-    control_name: _FrameArg = "",
+    control_name: _ControlNameArg = "",
     steps: _StepsArg = None,
 ) -> _ActResult:
     """Computer Use 操作电脑、点击、输入、滚动、等待或按快捷键。click or move by exact target name
@@ -575,12 +641,111 @@ def act(
     pixel changes. expect_label checks an exact label
     in expect_region [x,y,w,h]. force requires explicit approval.
     """
-    global _snapshot, _armed_until
+    global _snapshot
     agent = _get_agent()
     if reason := agent._stop_reason():
         return f"STOPPED: {reason}. Wait for the user's instruction."
     if _interaction and _interaction.mouse.held:
         return "Finish the active gesture with gesture(action='up')."
+    win_view = None
+    if sys.platform == "win32":
+        if control_name:
+            return (
+                "NOT EXECUTED: Windows controls use a name or ref. For images use a frame gesture."
+            )
+        visual = (
+            steps is not None
+            or kind in ("drag", "batch")
+            or point is not None
+            or end_point is not None
+        )
+        if visual:
+            from .win_frames import ImageActions
+
+            batch = steps is not None or kind == "batch"
+            if (
+                not frame
+                or not _interaction
+                or action_json is not None
+                or force
+                or buttons is not None
+                or text is not None
+                or keys is not None
+                or gesture
+                or seconds != 1
+                or check
+                or expect_label
+                or expect_region is not None
+                or (amount and kind != "scroll")
+            ):
+                return "NOT EXECUTED: Windows image gesture needs one frame and no other input."
+            if batch:
+                if (
+                    kind not in (None, "batch")
+                    or not steps
+                    or not 2 <= len(steps) <= 6
+                    or target
+                    or point is not None
+                    or end_point is not None
+                ):
+                    return "NOT EXECUTED: use kind=batch, full window frame and 2..6 independent steps."
+                try:
+                    tasks = [_FrameStep.model_validate(step) for step in steps]
+                except ValueError:
+                    return "NOT EXECUTED: check the independent batch steps."
+            else:
+                if (
+                    kind not in ("click", "move", "drag", "scroll")
+                    or point is None
+                    or not target.strip()
+                    or (kind == "scroll" and not amount)
+                ):
+                    return "NOT EXECUTED: provide point, description and a supported image action."
+                tasks = [
+                    SimpleNamespace(
+                        kind=kind, point=point, end_point=end_point, target=target, amount=amount
+                    )
+                ]
+            _arm_cross(agent)
+            _reset_snapshot(agent)
+            try:
+                return ImageActions(agent, _interaction, _config, window.strip()).run(
+                    frame, tasks, batch, next_frame, verify=verify
+                )
+            finally:
+                _finish_input(agent, False)
+        if frame or next_frame:
+            if not frame and kind in ("key", "type") and window.strip() and _interaction:
+                frame = _interaction.frames.last_id
+            if (
+                not next_frame
+                or not frame
+                or not _interaction
+                or kind not in ("key", "type")
+                or action_json is not None
+                or buttons is not None
+                or verify
+                or check
+                or force
+                or expect_label
+                or expect_region is not None
+                or amount
+                or seconds != 1
+                or (kind == "key" and (target or text is not None or not keys))
+                or (kind == "type" and (not text or keys or (target and not is_ref(target))))
+            ):
+                return "NOT EXECUTED: Windows key/type feedback needs a current frame and next_frame=true. Without a frame omit next_frame and verify focus."
+            try:
+                win_view = _interaction.frames.source(
+                    agent, frame, _config, window.strip(), keyboard=True
+                )
+            except (ValueError, RuntimeError, OSError) as exc:
+                return f"NOT EXECUTED: {exc} Inspect the intended field before input."
+            if kind == "type" and target:
+                if win_view.field is None or target != win_view.field.id:
+                    return "NOT EXECUTED: use the focused edit ref from this image."
+                _snapshot = Observation(elements=[win_view.field])
+            frame, next_frame = "", False
     if steps is not None or kind == "batch":
         if (sys.platform != "darwin" or kind not in (None, "batch") or force or verify
                 or action_json is not None or buttons is not None or target or control_name
@@ -811,6 +976,15 @@ def act(
                 require_target=action_json is None,
                 native_only=buttons is not None,
                 **({"frame_target": frame_target} if frame_target else {}),
+                **(
+                    {
+                        "before_motion": lambda: win_view.guard(
+                            agent.backend, window.strip(), keyboard=True
+                        )
+                    }
+                    if win_view
+                    else {}
+                ),
             )
             if not record.ok:
                 if record.error and record.error.startswith("blocked by safety policy"):
@@ -874,6 +1048,12 @@ def act(
             if "readback unconfirmed" in result:
                 result += " REPLAN: check this field with vision before deciding what remains."
         result += tab_feedback(agent.backend, focus, agent._wait)
+        if win_view:
+            if kind == "type" and "verified by field readback" not in result:
+                return result + " REPLAN. Read the original field before further input."
+            return _interaction.frames.feedback(
+                agent, win_view, window.strip(), result, keyboard=kind == "type"
+            )
         if expired_frame:
             result += f" Frame {expired_frame} expired after input."
         feedback = action_json is None and kind in ("click", "set_value") and not next_frame
@@ -926,9 +1106,7 @@ def act(
         if not quiet_wait and sys.platform == "darwin":
             _mac_idle(agent)
         elif not quiet_wait:
-            _armed_until = time.monotonic() + 1.35
-            if agent.overlay:
-                agent.overlay.dismiss(0 if _stop_event.is_set() else 1.35)
+            _windows_idle(agent)
 
 
 def _arm_cross(agent):
@@ -937,15 +1115,14 @@ def _arm_cross(agent):
     _arm(agent)
 
 
-def _disarm(agent, *, preserve_view=False):
+def _disarm(agent, *, preserve_view=False, end=False):
     global _armed_until, _snapshot
     _armed_until = 0.0
     if not preserve_view:
         _snapshot = Observation()
         if _interaction:
             _interaction.frames.clear()
-    if agent.overlay:
-        agent.overlay.dismiss(0.35)
+    _windows_idle(agent, end=end)
 
 
 def _reset_snapshot(agent=None):
@@ -957,10 +1134,7 @@ def _reset_snapshot(agent=None):
 
 
 def _finish_input(agent, held):
-    global _armed_until
-    _armed_until = time.monotonic() + (30.0 if held else 1.35)
-    if agent.overlay:
-        agent.overlay.dismiss(0.6)
+    _windows_idle(agent, held=held)
 
 
 if sys.platform == "win32":

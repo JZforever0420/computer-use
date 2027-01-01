@@ -67,7 +67,9 @@ def register(mcp, get_agent, arm, disarm, interaction=None):
                 info.update(ok=False, error=type(exc).__name__)
                 raise
             finally:
-                if read_only:
+                if info.get("end"):
+                    disarm(agent, end=True)
+                elif read_only:
                     disarm(agent, preserve_view=True)
                 else:
                     disarm(agent)
@@ -177,12 +179,13 @@ def register(mcp, get_agent, arm, disarm, interaction=None):
         title can be a w-ref from windows. To launch an absent utility, use its
         short name as both title and launch, e.g. paint. Optional query
         returns only exact OCR matches (optional absolute region [x,y,w,h]). After a focus change verify the intended window before further input.
-        Use an empty title to release the binding. No text entry.
+        After the whole task, use title="" to end the indicator and release the binding.
         """
         from .app_switch import activate
 
         async with activity("switch_app", "切换应用") as (agent, info):
             if not title.strip():
+                info["end"] = True
                 if hasattr(agent, "pointer_guard"):
                     agent.pointer_guard.clear()
                 agent.backend.release_binding()
@@ -239,11 +242,21 @@ def register(mcp, get_agent, arm, disarm, interaction=None):
         exact title or w-ref. list/read/locate keep the current view. locate(title,query)
         finds exact text via background OCR. region
         [x,y,w,h] in 0..1000 relative to the window. read finds native controls.
-        invoke/set_value require unique native controls. reveal(path) shows the file in
+        invoke uses query=exact name or #AutomationId. set_value uses query and text.
+        Both require one unique native control. reveal(path) shows the file in
         Explorer. arrange(title, other) tiles two windows, restore undoes the layout.
         drag_file can also handle selection and layout for a file drag."""
         from .app_switch import find_window, list_windows
         from .window_probe import locate
+
+        # For invoke there is no value to write. Some clients put the native
+        # label in text as they do for locate. Keep exact matching downstream.
+        if mode == "invoke" and text:
+            if query.strip() and text.strip() != query.strip():
+                return "NOT EXECUTED: use a single exact control name as query."
+            query, text = text.strip(), ""
+        if mode in ("invoke", "set_value") and not query.strip():
+            return "NOT EXECUTED: specify query=exact control name or #AutomationId."
 
         async with activity(
             "windows", "窗口定位", read_only=mode in {"list", "read", "locate"}

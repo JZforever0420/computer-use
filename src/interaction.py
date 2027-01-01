@@ -9,12 +9,15 @@ from datetime import UTC, datetime
 from typing import Literal
 
 from mcp.server.fastmcp import Image
+from pydantic import StrictBool
 
 from .execution import tab_feedback, tab_focus
 from .gestures import Gestures, SequenceInterrupted, key_sequence, normalize_keys
 from .models import Action
+from .pointer_guard import pointer_identity
 from .safety import RiskLevel
-from .vision_frames import VisionFrames
+from .targeting import check_repeat_target
+from .win_frames import WindowsFrames
 
 Motion = Literal[
     "drag",
@@ -74,7 +77,7 @@ def drag_evidence(before, after, points):
 class Interaction:
     def __init__(self):
         self.active = False
-        self.frames = VisionFrames()
+        self.frames = WindowsFrames()
         self.mouse = Gestures(hold_timeout=30)
 
     def release(self):
@@ -180,7 +183,7 @@ class Interaction:
             )
             return [info, Image(data=data, format="png")]
 
-        @mcp.tool()
+        @mcp.tool(structured_output=False)
         def gesture(
             action: Motion,
             frame: str = "",
@@ -196,7 +199,8 @@ class Interaction:
             drop_window: str = "",
             track_fraction: float | None = None,
             dismiss_after: float | None = None,
-        ) -> str:
+            next_frame: StrictBool = False,
+        ) -> str | list[str | Image]:
             """Computer Use 拖动、拖拽、放下、点击、鼠标和按键操作。Real pointer or keyboard input. Use the latest vision frame and
             points=[[x,y],...] in that image. drag takes start, optional waypoints,
             then end in ONE call. Otherwise coordinates are desktop pixels. Use
@@ -212,13 +216,16 @@ class Interaction:
             For separate presses on a fixed panel use key with window and sequence instead
             (1..24 entries, e.g. ["2","3","tab","ctrl+a"]). hold_key uses seconds.
             scroll uses direction and amount.
-            Optional ctrl,shift,alt modifiers. Observe after acting; never replay blindly."""
+            Optional ctrl,shift,alt modifiers. Use next_frame=true with a window frame for
+            immediate result images. For independent image steps use act batch. Never replay blindly."""
             agent = get_agent()
             start = time.monotonic()
             b = agent.backend
             was_held = self.mouse.held
             landing = getattr(agent, "pointer_guard", None)
             anchor = None
+            feedback = None
+            keep_frame = False
             info = {"action": action, "frame": frame, "ok": False}
 
             def recheck(stage):
@@ -237,6 +244,26 @@ class Interaction:
 
             try:
                 agent._wait(0)
+                if next_frame:
+                    # A keyboard action has no coordinates to reinterpret.
+                    # Reuse only a still valid focus-checked image in the named window.
+                    if not frame and action == "key" and window.strip():
+                        frame = self.frames.last_id
+                    if (
+                        not frame
+                        or was_held
+                        or action in ("down", "up", "hold_key")
+                        or drop_window
+                        or dismiss_after is not None
+                    ):
+                        keep_frame = not was_held
+                        raise ValueError(
+                            "No input. next_frame needs one same-window frame and a complete gesture. "
+                            "For a key without an image, omit next_frame."
+                        )
+                    feedback = self.frames.source(
+                        agent, frame, config, window, keyboard=action == "key"
+                    )
                 if dismiss_after is not None and (
                     action != "right_click" or not 0 <= dismiss_after <= 20
                 ):
@@ -403,6 +430,8 @@ class Interaction:
                 def guard():
                     nonlocal pending
                     check_window()
+                    if feedback and action == "key":
+                        feedback.guard(b, window, keyboard=True)
                     if pending:
                         pending = False
                         recheck("dispatch")
@@ -416,6 +445,17 @@ class Interaction:
                     info["checked_before_press"] = True
                     landing.clear()
                     agent._wait(0)
+
+                # A popup or another control can replace the original hit
+                # without changing the top-level HWND or pointer position.
+                previous_hit = None
+
+                def check_click(point, completed):
+                    nonlocal previous_hit
+                    current = pointer_identity(b, point)
+                    if completed:
+                        check_repeat_target(previous_hit, current, completed)
+                    previous_hit = current
 
                 focus = tab_focus(b, chords[0] if len(chords) == 1 and action == "key" else None)
                 message = self.mouse.run(
@@ -433,6 +473,11 @@ class Interaction:
                     cross_window=bool(drop_window),
                     before_drop=(lambda: cross(True)) if cross else None,
                     **({"before_press": before_press} if press_here else {}),
+                    **(
+                        {"check_click": check_click}
+                        if action in ("double_click", "triple_click")
+                        else {}
+                    ),
                 )
                 if action == "move" and not was_held and landing is not None:
                     agent._wait(0.08)
@@ -487,6 +532,16 @@ class Interaction:
                 if agent.overlay and xy and action not in ("down", "move"):
                     agent.overlay.ripple(*xy[-1])
                 message += tab_feedback(b, focus, agent._wait)
+                if feedback:
+                    answer = self.frames.feedback(
+                        agent,
+                        feedback,
+                        window,
+                        f"executed: {message}",
+                        delay=0.08 if before else 0.16,
+                    )
+                    keep_frame = isinstance(answer, list)
+                    return answer
                 if self.frames.last_id and action not in ("move", "down"):
                     message = message.rstrip(".") + ". Frame expired after input."
                 return f"executed: {message}"
@@ -497,7 +552,7 @@ class Interaction:
             finally:
                 if not info["ok"] and self.mouse.held:
                     self.mouse.release()
-                if not self.mouse.held and (action != "move" or not info["ok"]):
+                if not keep_frame and not self.mouse.held and (action != "move" or not info["ok"]):
                     self.frames.clear()
                 self.active = False
                 reset_snapshot()

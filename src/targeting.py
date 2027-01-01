@@ -91,6 +91,14 @@ def _click_target(identity):
     return identity
 
 
+def check_repeat_target(previous, current, completed: int) -> None:
+    """The first press may grant focus. Further presses must keep that focus."""
+    if completed == 1:
+        previous, current = _click_target(previous), _click_target(current)
+    if current != previous:
+        raise RuntimeError("Partial gesture. Target changed. Do not replay.")
+
+
 def point_and_verify(
     view,
     point,
@@ -198,12 +206,7 @@ def point_and_verify(
                         wait(0.055)
                         # pointer_identity also rechecks the foreground and occlusion.
                         current = pointer_identity(backend, point)
-                        if index == 1:
-                            changed = _click_target(current) != _click_target(identity)
-                        else:
-                            changed = current != identity
-                        if changed:
-                            raise RuntimeError("Partial gesture. Target changed. Do not replay.")
+                        check_repeat_target(identity, current, index)
                         identity = current
                         wait(0)
                         if backend.position() != point:

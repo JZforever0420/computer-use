@@ -277,3 +277,23 @@ def test_multi_query_both_channels_one_observation(monkeypatch, tmp_path):
     view = server.observe(mode="both", query="预览|星舟")
     assert "预览" in view and "星舟" in view and "长河" not in view
     assert backend.captures == 1 and backend.serial == 2
+
+
+def test_named_background_invoke_normalizes_only_unambiguous_labels(monkeypatch, tmp_path):
+    _, agent = harness("button", tmp_path, monkeypatch)
+    invoke = Mock(return_value="executed")
+    monkeypatch.setitem(
+        sys.modules,
+        "src.app_switch",
+        SimpleNamespace(list_windows=Mock(), find_window=lambda title: 55),
+    )
+    monkeypatch.setitem(sys.modules, "src.window_probe", SimpleNamespace(locate=Mock()))
+    monkeypatch.setitem(sys.modules, "src.background", SimpleNamespace(background_controls=invoke))
+    mcp = FastMCP("background")
+    register(mcp, lambda: agent, Mock(), Mock())
+    assert "NOT EXECUTED" in call(mcp, "windows", mode="invoke", title="Board", text="X", query="Y")
+    assert "NOT EXECUTED" in call(mcp, "windows", mode="set_value", title="Board", text="X")
+    invoke.assert_not_called()
+    assert "executed" in call(mcp, "windows", mode="invoke", title="Board", text="X")
+    assert invoke.call_count == 1
+    assert invoke.call_args.kwargs["query"] == "X" and not invoke.call_args.kwargs["text"]

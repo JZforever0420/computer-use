@@ -97,6 +97,17 @@ MCP 注册名为 `computer`，便携 Skill 名为 `computer-use`。按 [Claude �
 
 只安装和测试可用 `.\install.ps1 -NoRegister`。指定其他配置文件可用 `.\install.ps1 -Config <绝对路径>`。备份位于原文件旁边，可能含有其他服务的敏感配置，请妥善保管。卸载时正常退出 Claude，只移除 `mcpServers.computer` 后再启动。整份恢复旧备份可能覆盖之后的配置修改。
 
+需要同步个人 Skill 时可在安装命令后加 `-InstallSkill`。安装器仅升级本项目已知的原版 Windows 技能。用户编辑过的同名文件会保留。更新代码和依赖后正常重启 Claude，已运行的 MCP 进程不会自动加载修改。
+
+### Windows 批量操作和即时回图
+
+- 用 `vision` 的完整窗口图定位独立的操作。批次适合固定面板上的多个开关、画布上分开的笔画等。点按和拖动都使用原图像素。不要把后一步依赖前一步结果、跨窗口、提交、确认、保存或删除的操作合在一个批次。
+- 示例为 `act(kind="batch", frame="当前图号", steps=[{"kind":"click","point":[132,98],"target":"左侧开关"},{"kind":"drag","point":[115,192],"end_point":[335,192],"target":"下方滑杆至右端"}])`。用实际画面的坐标和描述替换示例。每批 2 至 6 步。每步前检查原窗口、控件、鼠标、焦点及未缩放的局部像素。点击本身可令目标按钮或复选框获焦，移到无关输入框则中断。
+- 批次有一张结果图。单独按图操作时，`act` 和 `gesture` 都支持 `frame` 与 `next_frame=true`。单次 `act` 的点击、移动、拖动和滚动使用 `point`、`target`，拖动还需要 `end_point`。多段路径继续用 `gesture`。完整窗口图包含稳定焦点时，按键或向已聚焦的编辑器输入后也能请求同一区域的结果图。客户端应读取 MCP content 中的文本和 PNG 块。Mac 和 Windows 的 `act` 均可返回多种内容，客户端不应依赖单一字符串的 structuredContent。
+- `completed=n/N` 统计已执行且落点附近有变化的步骤，界面真实结果仍由模型核实。未执行、部分完成或效果不明时只处理尚未完成的部分。图号一次消费。窗口身份、几何位置或授权变化时可不回图。不可因为缺少回图就重放动作。
+- Windows 的 `agent.windows_pacing` 默认开启，短文本按 Unicode 组合字符输入，长文本分组。传入整段文字即可。设置为 false 可关闭计划停顿。焦点中断后重新选中原输入框并观察。只有能读取原选区、光标、文本前后文，且同一控件的读回与已发出的前缀一致时，才返回 `READBACK confirmed prefix n/N`。按换行归一为 LF 后的 Unicode 码点计数，核对后只输入剩余后缀。无法确认时保留当前内容。工具不会自动重发。
+- 操作后边缘与真实指针光晕在推理期间保持显示，空闲 5 分钟自动收起。完成后调用 `switch_app(title="")` 主动结束，Esc 可随时停止已激活的操作。用[移交卡](examples/packing-check.html)和[样线](examples/line-proof.html)可复核独立点击、拖动与结果图。该能力不依赖特定应用或模型。参见[Windows 实测数据与限制](docs/windows-frame-validation.md)。
+
 ## 看图、拖拽和后台窗口
 
 能从控件读到的信息先用 `observe`。只关心画面有无改变时用 `mode="pixels"`。定位单个文字用局部 OCR，定位已有图标用模板。需要理解颜色、空间关系或画布内容时，让支持看图的模型调用 `vision`。这些能力共用同一套桌面坐标映射，无需再部署一个视觉模型。

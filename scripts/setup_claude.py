@@ -17,6 +17,7 @@ from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 
 SERVER_NAME = "computer"
+_PREVIOUS_WINDOWS_SKILL = "64094033afe1983f98b6ac576a5481869aac3973d368a526bcf691e7368b00c3"
 # Exact unmodified Mac skill shipped before switch_app (release 6201192).
 _PREVIOUS_MAC_SKILL = "3bacbc1aee3022012f3294819cb4198e1631e4b8fea4af16075b78b22f378967"
 _SWITCH_MAC_SKILL = "5b5a8986709fa94558453233acb9d70f2c4aa677e1c39d9131f7e642c58db8f2"  # 312d2d3
@@ -117,7 +118,12 @@ def install_skill(path: Path, source: Path, *, check_only: bool = False):
         old = path.read_bytes()
         if old == body:
             return
-        if (
+        upgrade_windows = (
+            sys.platform == "win32"
+            and source.name == "SKILL.md"
+            and hashlib.sha256(old.replace(b"\r\n", b"\n")).hexdigest() == _PREVIOUS_WINDOWS_SKILL
+        )
+        if not upgrade_windows and (
             sys.platform != "darwin" or source.name != "macos.md"
             or hashlib.sha256(old).hexdigest() not in {
                 _PREVIOUS_MAC_SKILL, _SWITCH_MAC_SKILL, _RECOVERY_MAC_SKILL, _MODEL_MAC_SKILL,
@@ -135,7 +141,7 @@ def install_skill(path: Path, source: Path, *, check_only: bool = False):
                 tmp.replace(path)
             finally:
                 tmp.unlink(missing_ok=True)
-            print("Updated project Mac Skill:", path)
+            print("Updated project Windows Skill:" if upgrade_windows else "Updated project Mac Skill:", path)
         return
     if not check_only:
         path.parent.mkdir(parents=True, exist_ok=True)

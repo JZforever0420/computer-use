@@ -3,6 +3,7 @@
 param(
     [switch]$NoRegister,
     [string]$Config,
+    [switch]$InstallSkill,
     [switch]$LocalUv
 )
 $ErrorActionPreference = 'Stop'
@@ -50,6 +51,7 @@ try {
     if ($LASTEXITCODE) { throw 'Could not install the Python runtime and dependencies' }
     $options = @()
     if ($NoRegister) { $options += '--no-register' }
+    if ($InstallSkill) { $options += '--install-skill' }
     if ($Config) { $options += @('--config', $Config) }
     & '.\.venv\Scripts\python.exe' -I -X utf8 scripts/setup_claude.py @options
     if ($LASTEXITCODE) { throw 'MCP setup failed' }

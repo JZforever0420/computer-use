@@ -22,6 +22,7 @@ class LLMConfig(BaseModel):
 class AgentConfig(BaseModel):
     max_steps: int = 50
     macos_pacing: bool = True
+    windows_pacing: bool = True
     output_dir: str = ".computer-use"
     stop_file: str = ".computer-use/STOP"
     use_visual_fallback: bool = True

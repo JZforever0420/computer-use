@@ -172,6 +172,10 @@ class WindowsBackend(PerceptionBackend, ExecutionBackend):
         self._ids = itertools.count(1)
         self._snapshot_window = None
         self._binding = None
+        self.paced = True
+        self.typing = False
+        self.stop_check = lambda: None
+        self._pending_edit = None
         self._permissions = None
         self._observed: dict[str, Element] = {}
         self._controls: dict[str, object] = {}  # element id -> uiautomation Control
@@ -240,6 +244,7 @@ class WindowsBackend(PerceptionBackend, ExecutionBackend):
     def _readback(self, control, text, *, replace, before=None):
         for delay in (0.05, 0.1, 0.2):
             time.sleep(delay)
+            self.check_foreground()
             after = self._read_text(control)
             matched = matches_edit(before, after, text, replace)
             if not matched and replace:
@@ -474,9 +479,99 @@ class WindowsBackend(PerceptionBackend, ExecutionBackend):
     def binding(self):
         return self._binding
 
+    @property
+    def observation_window(self):
+        """Identity already checked by observe/remember_window. Never refocus here."""
+        return self._binding or self._snapshot_window
+
     def release_binding(self):
         self._binding = None
         self._snapshot_window = None
+
+    def check_batch_window(self):
+        hwnd = self._foreground()
+        if (
+            not visible_target(hwnd)
+            or not win32gui.IsWindowEnabled(hwnd)
+            or win32gui.GetClassName(hwnd) == "#32770"
+            or win32gui.GetWindow(hwnd, win32con.GW_OWNER)
+        ):
+            raise RuntimeError("Use individual actions outside a stable top-level window.")
+
+    def point_label(self, point):
+        self.check_foreground()
+        self.check_access("read")
+        control = self._auto.ControlFromPoint(*point)
+        if control is None:
+            return ""
+        if control.IsPassword:
+            raise PermissionError("Protected field.")
+        if not control.IsEnabled or control.IsOffscreen:
+            raise RuntimeError("Control unavailable.")
+        return (control.Name or "")[:240]
+
+    def action_caption(self, point):
+        """Report the actual toolbar/control hit, never an editor's text or value."""
+        self.check_foreground()
+        self.check_access("read")
+        control = self._auto.ControlFromPoint(*point)
+        if not control or control.IsPassword:
+            return ""
+        if control.ControlTypeName in {
+            "ButtonControl",
+            "RadioButtonControl",
+            "CheckBoxControl",
+            "MenuItemControl",
+            "ListItemControl",
+            "SplitButtonControl",
+            "TabItemControl",
+        }:
+            return " ".join((control.Name or "").split())[:70]
+        return ""
+
+    def focus_at_point(self, point, expected):
+        control = self._auto.GetFocusedControl()
+        if not control or control.IsPassword or control.IsOffscreen:
+            return False
+        if control.ControlTypeName not in (
+            "CheckBoxControl",
+            "RadioButtonControl",
+            "ButtonControl",
+            "ListItemControl",
+        ):
+            return False
+        rect = control.BoundingRectangle
+        x, y = point
+        return (
+            rect.left <= x < rect.right
+            and rect.top <= y < rect.bottom
+            and expected == self.focus_token()
+        )
+
+    def focused_edit(self, expected):
+        """Expose one freshly observed editor, never its contents."""
+        control = self._auto.GetFocusedControl()
+        if (
+            not control
+            or not control.HasKeyboardFocus
+            or not control.IsEnabled
+            or control.IsOffscreen
+        ):
+            return None
+        role = control.ControlTypeName
+        if role not in ("EditControl", "DocumentControl") or control.IsPassword:
+            return None
+        if role == "DocumentControl" and not control.GetPattern(self._auto.PatternId.TextPattern):
+            return None
+        r = control.BoundingRectangle
+        bounds = (int(r.left), int(r.top), int(r.right - r.left), int(r.bottom - r.top))
+        name = (control.Name or "").strip()
+        if min(bounds[2:]) <= 0 or expected is None or self.focus_token() != expected:
+            return None
+        el = Element(id=f"e{next(self._ids)}", role=role, name=name, focused=True, bounds=bounds)
+        self._observed = {el.id: el}
+        self._controls = {el.id: control}
+        return el.model_copy(update={"name": ""})
 
     def focus_token(self):
         """Compare provider identity for Tab navigation, without reading any text."""
@@ -486,6 +581,34 @@ class WindowsBackend(PerceptionBackend, ExecutionBackend):
         if not token or not token[0] or self._foreground() != hwnd:
             return None
         return hwnd, token[0]
+
+    def frame_rename(self, previous):
+        """Offer a replacement ref only for the very same foreground HWND and process."""
+        from ..app_switch import _describe, refreshed_ref
+        from ..vision_frames import window_identity
+
+        self.check_foreground()
+        current = window_identity(self)
+        if (
+            not isinstance(previous, tuple)
+            or len(previous) != 6
+            or previous == current
+            or previous[:3] + previous[4:] != current[:3] + current[4:]
+        ):
+            return None
+        if not visible_target(current[0]):
+            return None
+        self.check_access("read")
+        item = _describe(current[0])
+        if window_identity(self) != current:
+            return None
+        ref = refreshed_ref(item)
+        if window_identity(self) != current:
+            return None
+        return (
+            current,
+            f"Title changed. Current ref={ref}. Check the intended document before more input.",
+        )
 
     def changed_title_hint(self, ref: str) -> str:
         from ..app_switch import changed_title_hint
@@ -654,14 +777,49 @@ class WindowsBackend(PerceptionBackend, ExecutionBackend):
             pyautogui.press("backspace")
         return self._readback(control, text, replace=True)
 
-    @staticmethod
-    def move_to(x, y):
+    def move_to(self, x, y):
         pyautogui.failSafeCheck()
         if not win32api.MonitorFromPoint((x, y), win32con.MONITOR_DEFAULTTONULL):
             raise ValueError("Point is outside the connected monitors")
-        win32api.SetCursorPos((x, y))
+        if self.paced:
+            from .mac_pacing import trajectory
+
+            expected = win32api.GetCursorPos()
+            start = time.monotonic()
+            rect = win32gui.GetWindowRect(self._foreground())
+            bounds = rect[0], rect[1], rect[2] - rect[0], rect[3] - rect[1]
+            for deadline, point in trajectory(expected, (x, y), bounds):
+                time.sleep(max(0, start + deadline - time.monotonic()))
+                if reason := self.stop_check():
+                    raise InterruptedError(reason)
+                self.check_foreground()
+                if win32api.GetCursorPos() != expected:
+                    raise InterruptedError("Pointer moved externally.")
+                if not win32api.MonitorFromPoint(point, win32con.MONITOR_DEFAULTTONULL):
+                    continue
+                win32api.SetCursorPos(point)
+                self._confirm_motion(expected, point)
+                expected = point
+        else:
+            win32api.SetCursorPos((x, y))
         if win32api.GetCursorPos() != (x, y):
             raise RuntimeError("Could not reach the requested screen point")
+
+    def _confirm_motion(self, previous, requested):
+        # Delivery through an input hook can briefly report the preceding
+        # sample. Wait only for that exact transition. Never warp back.
+        for attempt in range(5):
+            actual = win32api.GetCursorPos()
+            if actual == requested:
+                return
+            if actual != previous:
+                raise InterruptedError("Pointer moved externally during motion.")
+            if attempt == 4:
+                raise RuntimeError("Pointer did not settle at the requested point. No click.")
+            time.sleep(0.004)
+            if reason := self.stop_check():
+                raise InterruptedError(reason)
+            self.check_foreground()
 
     @staticmethod
     def position():
@@ -681,6 +839,44 @@ class WindowsBackend(PerceptionBackend, ExecutionBackend):
         self.move_to(x, y)
         self.click_current()
 
+    def _selection(self, control):
+        from .win_typing import selection
+
+        try:
+            if control is None or control.IsPassword or not control.HasKeyboardFocus:
+                return None
+            if control.ControlTypeName not in ("EditControl", "DocumentControl"):
+                return None
+            pattern = control.GetPattern(self._auto.PatternId.TextPattern)
+            if pattern is not None:
+                return selection(pattern)
+        except (COMError, OSError, ValueError, TypeError, AttributeError, LookupError):
+            pass
+        return None
+
+    def typing_progress(self):
+        """Report a prefix only after reselecting the original focused control."""
+        item = self._pending_edit
+        if item is None:
+            return ""
+        if time.monotonic() >= item.until:
+            self._pending_edit = None
+            return ""
+        owner = self.focus_token()
+        if owner != item.owner:
+            return ""
+        now = self._selection(self._auto.GetFocusedControl())
+        n = item.confirmed(self.focus_token(), now)
+        if n is None:
+            return "READBACK unconfirmed. Inspect the original field. Never replay uncertain text."
+        if n == len(item.requested):
+            self._pending_edit = None
+            return "READBACK all text confirmed. Do not retype."
+        return (
+            f"READBACK confirmed prefix {n}/{len(item.requested)} Unicode code points. "
+            "Continue only the missing suffix after checking the original request."
+        )
+
     def _send_text(self, control, text: str):
         def guard():
             pyautogui.failSafeCheck()
@@ -694,9 +890,57 @@ class WindowsBackend(PerceptionBackend, ExecutionBackend):
         control = self._control(element_id) if element_id else self._auto.GetFocusedControl()
         if element_id and not control.HasKeyboardFocus:
             raise RuntimeError("Target does not have keyboard focus. Observe again.")
+        from .win_typing import PendingEdit, chunks
+
+        self._pending_edit = None
+        if control is not None and control.IsPassword:
+            raise PermissionError("Password fields are not supported.")
+        self.check_foreground()
+        owner = self.focus_token()
         before = self._read_text(control)
-        self._send_text(control, text)
-        return self._readback(control, text, replace=False, before=before)
+        original = self._selection(control)
+        value = normalize_lines(text)
+        pending = (
+            PendingEdit(owner, original, value)
+            if original and owner and len(value) <= 8192
+            else None
+        )
+        sent = 0
+
+        def guard():
+            if reason := self.stop_check():
+                raise InterruptedError(reason)
+            self.check_foreground()
+            if control is not None and not control.HasKeyboardFocus:
+                raise RuntimeError("Input focus changed")
+            if owner is not None and self.focus_token() != owner:
+                raise RuntimeError("Input control changed")
+
+        self.typing = True
+        try:
+            for delay, part in chunks(value, self.paced):
+                if delay:
+                    time.sleep(delay)
+                guard()
+                self._send_text(control, part)
+                sent += len(part)
+                if pending:
+                    pending.sent = sent
+            guard()
+            result = self._readback(control, text, replace=False, before=before)
+            guard()
+            if pending and "unconfirmed" in result:
+                self._pending_edit = pending
+                result += " " + self.typing_progress()
+            return result
+        except (RuntimeError, OSError, COMError, ValueError, AttributeError) as exc:
+            self._pending_edit = pending
+            raise RuntimeError(
+                f"Typing interrupted. Sent {sent}/{len(value)} code points. "
+                "Reselect and observe the original field for READBACK. Do not replay."
+            ) from exc
+        finally:
+            self.typing = False
 
     def press(self, keys: list[str]) -> None:
         if isinstance(keys, str):

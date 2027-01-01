@@ -7,6 +7,7 @@ factor, not the pixels of an entire virtual desktop.
 from __future__ import annotations
 
 import ctypes
+import math
 import queue
 import struct
 import time
@@ -16,7 +17,7 @@ import win32con as wc
 import win32gui as gui
 
 from .overlay import OVERLAY_TITLE, _QueueOverlay
-from .overlay_art import Layer, Point, Scene
+from .overlay_art import FADE, Layer, Point, Scene
 from .win_dpi import enable_per_monitor_dpi
 
 _create_dib = ctypes.windll.gdi32.CreateDIBSection
@@ -106,10 +107,55 @@ class _Surface:
         gui.DeleteDC(self.dc)
 
 
+ACTIVITY_TIMEOUT = 300.0
+
+
+class WindowsScene(Scene):
+    """The one halo follows the physical pointer, including during model turns."""
+
+    prominent_edges = True
+
+    def __init__(self, hotkey="Esc"):
+        super().__init__(hotkey)
+        self.deadline = None
+
+    def update(self, cmd, now, mouse):
+        if not self.active(now):
+            self.deadline = None
+        if cmd[0] == "activity":
+            if cmd[2] <= now:
+                return
+            self.deadline = cmd[2]
+            cmd = ("banner", cmd[1])
+        elif cmd[0] == "dismiss":
+            self.deadline = None
+            if not cmd[1]:
+                self.focus = None
+                self.ripples.clear()
+        super().update(cmd, now, mouse)
+        if self.deadline is not None:
+            self.until = min(self.until, self.deadline)
+        self.origin = self.target = None
+
+    def interval(self, now):
+        return (
+            1 / 60
+            if self.ripples or now - self.started < 0.3 or now >= self.until - FADE
+            else 1 / 30
+        )
+
+
 class WindowsOverlay(_QueueOverlay):
+    def activity(self, label, *, busy=False):
+        deadline = math.inf if busy else time.monotonic() + ACTIVITY_TIMEOUT
+        self._queue.put(("activity", "正在使用电脑  ·  " + label, deadline))
+
+    def finish(self):
+        self.dismiss()
+
     def _run(self):
         enable_per_monitor_dpi()
-        scene = Scene(self.hotkey)
+        scene = WindowsScene(self.hotkey)
         surfaces: dict[str, _Surface] = {}
         next_frame = 0.0
         try:
@@ -144,7 +190,7 @@ class WindowsOverlay(_QueueOverlay):
                     visible.add(layer.name)
                 for name in surfaces.keys() - visible:
                     surfaces.pop(name).close()
-                next_frame = now + 1 / 60
+                next_frame = now + scene.interval(now)
         finally:
             for surface in surfaces.values():
                 surface.close()

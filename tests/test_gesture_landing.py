@@ -49,7 +49,11 @@ class Desktop:
         return self.window
 
     def pointer_identity(self, point):
-        return self.window, self.focus, self.hit
+        # Match the native Windows token, including keyboard focus inside
+        # the GUI-thread info as well as the separate UIA focus identity.
+        gui = (self.focus, 0, 0, 0, 0)
+        native = (self.window, 19, 5, (), 144, 2, 144, 144, 22, (5, 19), (), gui)
+        return point, native, self.hit, self.focus
 
     def capture(self, region):
         x, y, w, h = region or (-400, 20, 400, 200)
@@ -100,6 +104,7 @@ async def rig(tmp_path):
         output_dir=tmp_path,
         overlay=None,
         _wait=Mock(),
+        _stop_reason=lambda: None,
     )
     mcp = FastMCP("gesture-landing")
     bridge = Interaction()
@@ -233,15 +238,52 @@ async def test_target_can_change_even_after_initial_native_preflight(rig, points
         ("middle_click", [HERE, THERE]),
     ],
 )
-async def test_deliberate_motion_and_focus_change_after_press_are_not_rechecked(
-    rig, action, points
-):
+async def test_deliberate_motion_and_first_press_focus_gain_are_allowed(rig, action, points):
     await land(rig)
     result = await rig.call(action, points=points)
     assert not result.isError and rig.guard.point is None
     assert rig.b.pos == (points[-1] if points else HERE)
     presses = [e for e in rig.b.events if e[0] == "button" and e[2]]
     assert len(presses) == (2 if action == "double_click" else 1)
+
+
+@pytest.mark.parametrize(
+    "action,change,expected",
+    [
+        ("double_click", "gain_focus", 2),
+        ("triple_click", "gain_focus", 3),
+        ("double_click", "new_control", 1),
+        ("triple_click", "second_focus_change", 2),
+        ("triple_click", "lost_provider", 1),
+    ],
+)
+async def test_image_multiclick_checks_the_control_inside_one_window(rig, action, change, expected):
+    result = await rig.client.call_tool("vision", {"max_side": 400})
+    assert not result.isError
+    identity = rig.b.pointer_identity
+
+    def current(point):
+        assert point == HERE
+        completed = rig.b.events.count(("button", "left", False))
+        if completed:
+            if change == "lost_provider":
+                raise RuntimeError("provider unavailable")
+            if change == "new_control":
+                rig.b.hit = 24
+            if change != "second_focus_change":
+                rig.b.focus = 12
+        return identity(point)
+
+    rig.b.pointer_identity = current
+    result = await rig.call(action, frame=rig.bridge.frames.last_id, points=[[121, 101]])
+    assert not result.isError
+    text = result.content[0].text
+    if change == "gain_focus":
+        assert text.startswith("executed:")
+    else:
+        assert text.startswith(f"PARTIAL: completed={expected}/") and "Do not replay" in text
+    assert rig.b.events.count(("button", "left", True)) == expected
+    assert rig.b.events.count(("button", "left", False)) == expected
 
 
 async def test_split_drag_does_not_arm_while_held(rig):

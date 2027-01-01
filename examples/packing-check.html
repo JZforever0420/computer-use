@@ -1,0 +1,27 @@
+<!doctype html>
+<html lang="zh-CN"><meta charset="utf-8"><title>溪湾移交卡</title>
+<style>
+*{box-sizing:border-box}
+body{background:#f3f5f8;color:#17364a;font:20px/1.6 'Microsoft YaHei',sans-serif;margin:0}
+main{margin:32px auto;width:90%;max-width:1020px}
+header{display:flex;align-items:center;justify-content:space-between}
+button{font:inherit;padding:4px 18px}h1{font-size:27px}
+section{display:grid;grid-template-columns:1fr 1fr;gap:24px;margin:25px 0}
+label{cursor:pointer;background:white;border:2px solid #bdcbd5;border-radius:12px;display:block;padding:22px}
+strong{font-size:25px}small{display:block;font-size:18px;margin-top:10px}
+input{width:24px;height:24px;vertical-align:middle;accent-color:#19694d;float:right}
+label:has(:checked){background:#d7f2e6;border-color:#19694d}
+output{display:block;background:white;padding:16px 24px}
+b{display:none;color:#226141}
+section:has(#a:checked):has(#c:checked):has(#f:checked):not(:has(.other:checked))~output b{display:inline}
+</style>
+<main><header><h1>溪湾移交卡 · 批次 W-90</h1><button disabled>自动分拣 · 维护中</button></header>
+<p>本班只移交东线已核的常温箱。全部选对后会显示本次回执。</p>
+<section>
+<label><input id="a" type="checkbox"><strong>KR-31</strong><small>东线　已核　常温　37 件</small></label>
+<label><input class="other" type="checkbox"><strong>KR-13</strong><small>东线　已核　冷藏　30 件</small></label>
+<label><input id="c" type="checkbox"><strong>MN-24</strong><small>东线　已核　常温　56 件</small></label>
+<label><input class="other" type="checkbox"><strong>MN-42</strong><small>西线　已核　常温　45 件</small></label>
+<label><input class="other" type="checkbox"><strong>ZX-77</strong><small>东线　待核　常温　17 件</small></label>
+<label><input id="f" type="checkbox"><strong>ZX-71</strong><small>东线　已核　常温　28 件</small></label>
+</section><output>本地预览　<b>复核通过　回执 LQ-583</b></output></main></html>
