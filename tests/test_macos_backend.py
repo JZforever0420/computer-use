@@ -9,7 +9,7 @@ import pytest
 from PIL import Image, ImageGrab
 
 from src.backends import mac_pacing
-from src.backends.macos import MacOSBackend
+from src.backends.macos import MacOSBackend, WindowBindingLost
 from src.execution import PointerRequired, TargetUnavailable
 from src.perception import merge_button_labels
 
@@ -18,6 +18,8 @@ class FakeAX(SimpleNamespace):
     kAXErrorAPIDisabled = -25211
     kAXErrorActionUnsupported = -25206
     kAXErrorCannotComplete = -25204
+    kAXErrorAttributeUnsupported = -25205
+    kAXErrorNoValue = -25212
     kCGHIDEventTap = 0
     kCGEventFlagMaskCommand = 1 << 20
     kCGEventFlagMaskControl = 1 << 18
@@ -84,6 +86,7 @@ def test_unresponsive_system_ax_root_uses_verified_frontmost_pid(mac, monkeypatc
     appkit.NSWindow.windowNumberAtPoint_belowWindowWithWindowNumber_.return_value = 9
     monkeypatch.setitem(sys.modules, "AppKit", appkit)
     api = mac._as
+    api.nodes["app"]["AXFrontmost"] = True
     api.AXUIElementCreateApplication = Mock(return_value="app")
     api.AXUIElementGetPid = Mock(return_value=(0, 123))
     api.kCGWindowListOptionIncludingWindow = 8
@@ -443,3 +446,168 @@ def test_landing_patch_never_selects_another_window_or_an_ambiguous_surface(mac,
     mac._as.CGPreflightScreenCaptureAccess.return_value = False
     with pytest.raises(PermissionError, match="Screen Recording"):
         mac.capture_landing(region)
+
+
+@pytest.fixture
+def running_editor(mac, monkeypatch):
+    app = Mock()
+    app.bundleIdentifier.return_value = "com.apple.TextEdit"
+    app.processIdentifier.return_value = 42
+    app.isTerminated.return_value = False
+    lookup = Mock()
+    lookup.runningApplicationsWithBundleIdentifier_.return_value = [app]
+    monkeypatch.setitem(sys.modules, "AppKit", SimpleNamespace(NSRunningApplication=lookup))
+    api = mac._as
+    api.nodes["app"]["AXWindows"] = ["window"]
+    api.nodes["field"].update(AXRole="AXTextArea", AXNumberOfCharacters=0)
+    api.nodes["other_app"] = {"AXFocusedWindow": "other_window"}
+    api.nodes["other_window"] = {"AXRole": "AXWindow", "AXTitle": "Demo"}
+    api.nodes["root"]["AXFocusedApplication"] = "other_app"
+    api.AXUIElementCreateApplication = Mock(return_value="app")
+    api.AXUIElementGetPid = Mock(return_value=(0, 42))
+    api.kAXRaiseAction = "AXRaise"
+
+    def activate(element, attr, value):
+        assert (element, attr, value) == ("app", "AXFrontmost", True)
+        api.nodes["root"]["AXFocusedApplication"] = "app"
+        api.nodes["app"]["AXFrontmost"] = True
+        return 0
+
+    api.AXUIElementSetAttributeValue.side_effect = activate
+    return lookup
+
+
+def test_switch_checks_owner_empty_state_and_invalidates_old_controls(mac, running_editor):
+    old = mac.snapshot()[0].id
+    assert "empty=True" in mac.switch_app("com.apple.TextEdit", "Demo")
+    mac._as.AXUIElementSetAttributeValue.assert_called_once()
+    mac._as.AXUIElementPerformAction.assert_not_called()
+    assert not any(c.args[:2] == ("field", "AXValue")
+                   for c in mac._as.AXUIElementCopyAttributeValue.call_args_list)
+    with pytest.raises(TargetUnavailable, match="Unknown element"):
+        mac._element(old)
+    mac._as.nodes["field"]["AXNumberOfCharacters"] = 3
+    assert "empty=False" in mac.switch_app("com.apple.TextEdit")
+    mac._as.nodes["field"]["AXProtectedContent"] = True
+    assert "empty=" not in mac.switch_app("com.apple.TextEdit")
+    mac._as.nodes["root"]["AXFocusedApplication"] = "other_app"
+    assert not mac.window_matches("Demo")  # Same title, different AX window.
+    with pytest.raises(WindowBindingLost):
+        mac.snapshot()
+    assert "Released" in mac.switch_app("")
+    assert mac.window_matches("Demo")
+
+
+@pytest.mark.parametrize("case", [
+    "absent", "multiple", "fragment", "duplicate", "minimized", "wrong_pid",
+    "sheet", "missing_id", "terminated", "wrong_id",
+])
+def test_bad_switch_never_activates_or_falls_through(mac, running_editor, case):
+    api = mac._as
+    apps = running_editor.runningApplicationsWithBundleIdentifier_.return_value
+    if case == "absent":
+        apps.clear()
+    elif case == "multiple":
+        apps.append(apps[0])
+    elif case == "duplicate":
+        api.nodes["app"]["AXWindows"].append("other_window")
+    elif case == "minimized":
+        api.nodes["window"]["AXMinimized"] = True
+    elif case == "wrong_pid":
+        api.AXUIElementGetPid.return_value = (0, 51)
+    elif case == "sheet":
+        api.nodes["button"]["AXRole"] = "AXSheet"
+    elif case == "terminated":
+        apps[0].isTerminated.return_value = True
+    elif case == "wrong_id":
+        apps[0].bundleIdentifier.return_value = "com.example.Unrelated"
+    with pytest.raises(TargetUnavailable):
+        mac.switch_app("" if case == "missing_id" else "com.apple.TextEdit",
+                       "Dem" if case == "fragment" else "Demo")
+    with pytest.raises(WindowBindingLost):
+        mac.check_foreground()
+    api.AXUIElementSetAttributeValue.assert_not_called()
+    api.AXUIElementPerformAction.assert_not_called()
+    api.CGEventPost.assert_not_called()
+
+
+def test_switch_raises_only_the_requested_window(mac, running_editor):
+    api = mac._as
+    api.nodes["second"] = {"AXRole": "AXWindow", "AXTitle": "Second"}
+    api.nodes["app"].update(AXWindows=["second", "window"], AXFocusedWindow="second")
+
+    def do_raise(window, action):
+        assert (window, action) == ("window", "AXRaise")
+        api.nodes["app"]["AXFocusedWindow"] = window
+        return 0
+
+    api.AXUIElementPerformAction.side_effect = do_raise
+    assert "Active window" in mac.switch_app("com.apple.TextEdit", "Demo")
+    api.AXUIElementPerformAction.assert_called_once()
+
+
+def test_switch_timeout_and_stop_do_not_repeat_activation(mac, running_editor):
+    api = mac._as
+    api.AXUIElementSetAttributeValue.side_effect = None  # Request accepted, focus unchanged.
+    with pytest.raises(TargetUnavailable, match="verify"):
+        mac.switch_app("com.apple.TextEdit", "Demo")
+    mac.stop_check = lambda: "stop"
+    with pytest.raises(InterruptedError):
+        mac.switch_app("com.apple.TextEdit", "Demo")
+    api.AXUIElementSetAttributeValue.assert_called_once()
+    api.CGEventPost.assert_not_called()
+
+
+@pytest.mark.parametrize("case", ["new_sheet", "foreign_focus", "timeout"])
+def test_bound_window_rechecked_before_any_input(mac, running_editor, case):
+    mac.switch_app("com.apple.TextEdit", "Demo")
+    api = mac._as
+    if case == "new_sheet":
+        api.nodes["button"]["AXRole"] = "AXSheet"
+    elif case == "foreign_focus":
+        api.nodes["field"]["AXWindow"] = "other_window"
+    else:
+        base = api.AXUIElementCopyAttributeValue.side_effect
+        api.AXUIElementCopyAttributeValue.side_effect = (
+            lambda e, k, out: (-25204, None) if k == "AXChildren" else base(e, k, out)
+        )
+    with pytest.raises(WindowBindingLost):
+        mac.press(["cmd", "a"])
+    assert not mac.window_matches("Demo")
+    api.CGEventPost.assert_not_called()
+
+
+def test_bound_window_lost_after_update_is_unverified(mac, running_editor, tmp_path):
+    from src.agent import Agent
+    from src.models import Action
+
+    mac.switch_app("com.apple.TextEdit", "Demo")
+    agent = Agent(backend=mac, output_dir=tmp_path)
+    obs = mac.observe()
+    field = next(el for el in obs.elements if el.role == "AXTextArea")
+
+    def replace_once(control, name, text):
+        mac._as.nodes["root"]["AXFocusedApplication"] = "other_app"
+        return 0
+
+    mac._as.AXUIElementSetAttributeValue.reset_mock()
+    mac._as.AXUIElementSetAttributeValue.side_effect = replace_once
+    result = agent.perform(Action(kind="set_value", element_id=field.id, text="demo"), obs)
+    assert not result.ok and result.failure == "unverified"
+    mac._as.AXUIElementSetAttributeValue.assert_called_once()
+
+
+def test_switch_bypasses_stale_workspace_only_when_target_is_really_frontmost(mac, running_editor):
+    api = mac._as
+    api.AXUIElementCopyAttributeValue.side_effect = (
+        lambda e, k, _: (-25204, None) if e == "root" else (0, api.nodes[e].get(k))
+    )
+    api.nodes["app"]["AXFrontmost"] = False
+    # No NSWorkspace available in the fake AppKit module.
+    assert "empty=True" in mac.switch_app("com.apple.TextEdit", "Demo")
+    assert mac.window_matches("Demo")
+    assert mac.focus_token() == "field"
+    api.nodes["app"]["AXFrontmost"] = False
+    assert not mac.window_matches("Demo")
+    with pytest.raises(WindowBindingLost):
+        mac.snapshot()

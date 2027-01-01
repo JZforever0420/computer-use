@@ -31,8 +31,9 @@ def test_profile_and_personal_skill(tmp_path, monkeypatch):
     assert destination.read_bytes() == source.read_bytes()
     body = destination.read_text(encoding="utf8")
     assert "name: computer-use" in body and "mcp__computer__" in body
-    assert all(k in body for k in ("observe", "act", "request_access", "vision"))
-    assert not any(k in body for k in ("gesture", "submit_once", "switch_app", "drag_file"))
+    assert all(k in body for k in ("observe", "act", "request_access", "vision", "switch_app"))
+    assert "不要按字符拆分工具调用" in body
+    assert not any(k in body for k in ("gesture", "submit_once", "drag_file"))
     destination.write_text("other")
     with pytest.raises(ValueError, match="different"):
         setup_claude.install_skill(destination, source)
@@ -158,3 +159,79 @@ def test_access_only_prompts_for_one_explicit_missing_permission(monkeypatch, pe
     prompt.assert_called_once_with(permission)
     reset.assert_called_once_with()
     frames.clear.assert_called_once_with()
+
+
+def test_mac_switch_expires_frames_and_observations_even_when_target_absent(tmp_path):
+    from src.execution import TargetUnavailable
+
+    backend = Mock(spec=["begin_switch", "switch_app"])
+    agent = Agent(backend=backend, output_dir=tmp_path)
+    server = FastMCP("test")
+    reset, arm, disarm = Mock(), Mock(), Mock()
+    frames = macos_tools.register(server, lambda: agent, reset, Config(), arm=arm, disarm=disarm)
+    frames.clear = Mock()
+    agent.pointer_guard.clear = Mock()
+    agent.view.previous = object()
+    agent.view._before = object()
+    backend.switch_app.side_effect = TargetUnavailable("No match")
+    query = {"bundle_id": "com.apple.TextEdit", "title": "Untitled"}
+    result = asyncio.run(server.call_tool("switch_app", query))
+    assert "NOT READY" in result[1]["result"]
+    assert agent.view.previous is None and agent.view._before is None
+    backend.switch_app.assert_called_once_with("com.apple.TextEdit", "Untitled")
+    arm.assert_called_once_with(agent)
+    disarm.assert_called_once_with(agent)
+    agent.pointer_guard.clear.assert_called_once()
+    reset.assert_called_once()
+    frames.clear.assert_called_once()
+    agent.stop_event.set()
+    result = asyncio.run(server.call_tool("switch_app", query))
+    assert result[1]["result"].startswith("STOPPED")
+    assert backend.switch_app.call_count == 1
+    agent.stop_event.clear()
+    arm.side_effect = RuntimeError("Input monitoring unavailable")
+    with pytest.raises(ToolError, match="Input monitoring"):
+        asyncio.run(server.call_tool("switch_app", query))
+    assert backend.begin_switch.call_count == 2
+    assert disarm.call_count == 2
+    assert backend.switch_app.call_count == 1
+
+
+def test_mac_skill_upgrades_only_known_unmodified_file(tmp_path, monkeypatch):
+    import hashlib
+
+    source = tmp_path / "macos.md"
+    source.write_text("new")
+    path = tmp_path / "SKILL.md"
+    path.write_text("previous")
+    monkeypatch.setattr(setup_claude, "sys", SimpleNamespace(platform="darwin"))
+    monkeypatch.setattr(setup_claude, "_PREVIOUS_MAC_SKILL",
+                        hashlib.sha256(path.read_bytes()).hexdigest())
+    setup_claude.install_skill(path, source, check_only=True)
+    assert path.read_text() == "previous"
+    setup_claude.install_skill(path, source)
+    assert path.read_text() == "new"
+    path.write_text("custom")
+    with pytest.raises(ValueError, match="different"):
+        setup_claude.install_skill(path, source)
+    assert path.read_text() == "custom"
+
+
+def test_mac_type_uses_one_field_and_expires_its_ref(tmp_path, monkeypatch):
+    from src.models import Element, Observation
+
+    backend = Mock(spec=["type_text", "check_foreground"])
+    backend.type_text.return_value = "verified by field readback (AX, 5 input steps)"
+    agent = Agent(backend=backend, output_dir=tmp_path)
+    field = Element(id="e2", role="AXTextArea", focused=True, actions=["set_value"])
+    monkeypatch.setattr(mcp_server, "_snapshot", Observation(elements=[field]))
+    monkeypatch.setattr(mcp_server, "_get_agent", lambda: agent)
+    monkeypatch.setattr(mcp_server, "_arm", Mock())
+    monkeypatch.setattr(mcp_server, "_armed_until", 0)
+    monkeypatch.setattr(mcp_server, "sys", SimpleNamespace(platform="darwin"))
+    text = "中，A 🙂"
+    result = mcp_server.act(kind="type", target="e2", text=text)
+    assert "verified by field readback" in result and "Refs expired" in result
+    assert "Stale" in mcp_server.act(kind="type", target="e2", text=text)
+    backend.type_text.assert_called_once_with(text, element_id="e2")
+    assert text not in (tmp_path / "audit.jsonl").read_text()
