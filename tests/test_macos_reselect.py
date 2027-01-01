@@ -115,3 +115,72 @@ def test_window_replaced_during_activation_does_not_become_the_new_binding(edito
     api.AXUIElementPerformAction.assert_called_once_with("window", "AXRaise")
     with pytest.raises(WindowBindingLost):
         editor.check_foreground()
+
+
+def test_return_to_interrupted_document_after_visiting_another_document(editor):
+    api = editor._as
+    editor._interrupted_input = editor._InterruptedInput("window", "field", "", ("", ""), "demo")
+    assert "Second" in editor.switch_app(EDITOR, "Second")
+    assert editor.recovery_hint() == ""
+    api.nodes["copy"] = {"AXRole": "AXWindow", "AXTitle": "Demo"}
+    api.nodes["app"]["AXWindows"] = ["second", "copy"]
+    with pytest.raises(TargetUnavailable, match="Original window"):
+        editor.switch_app(EDITOR, "Demo")
+    api.AXUIElementPerformAction.assert_not_called()
+    assert "Second" in editor.switch_app(EDITOR)  # Failed recovery did not change the default.
+    api.nodes["app"]["AXWindows"].append("window")
+    api.nodes["field"].update(AXValue="de", AXNumberOfCharacters=2)
+    editor._selection = lambda _: (2, 0)
+    assert "Demo" in editor.switch_app(EDITOR, "Demo")
+    assert "confirmed prefix 2/4" in editor.recovery_hint()
+    assert "Demo" in editor.switch_app(EDITOR)
+    api.AXUIElementPerformAction.assert_called_once_with("window", "AXRaise")
+    api.CGEventPost.assert_not_called()
+
+
+@pytest.mark.parametrize("title", ["", "Demo"])
+def test_same_title_in_two_apps_and_return_after_replacement(editor, running_editor, monkeypatch, title):
+    api = editor._as
+    other = Mock()
+    other.bundleIdentifier.return_value = "org.example.Notes"
+    other.processIdentifier.return_value = 84
+    other.isTerminated.return_value = False
+    lookup = running_editor.runningApplicationsWithBundleIdentifier_
+    lookup.side_effect = {EDITOR: lookup.return_value, "org.example.Notes": [other]}.__getitem__
+    api.nodes["other_app"]["AXWindows"] = ["other_window"]
+    api.AXUIElementCreateApplication.side_effect = {42: "app", 84: "other_app"}.__getitem__
+    api.AXUIElementGetPid.side_effect = lambda w, _: (0, 84 if w == "other_window" else 42)
+
+    def activate(app, attr, value):
+        assert (attr, value) == ("AXFrontmost", True)
+        api.nodes["root"]["AXFocusedApplication"] = app
+        return 0
+
+    api.AXUIElementSetAttributeValue.side_effect = activate
+    launch = Mock(return_value=None)
+    monkeypatch.setattr(mac_launch, "launch_if_needed", launch)
+    assert "Demo" in editor.switch_app("org.example.Notes", "Demo", launch=True)
+    api.nodes["second"]["AXTitle"] = "Demo"
+    api.nodes["app"]["AXWindows"] = ["second"]
+    with pytest.raises(TargetUnavailable, match="Original window"):
+        editor.switch_app(EDITOR, title, launch=True)
+    launch.assert_called_once()
+    api.AXUIElementSetAttributeValue.assert_called_once_with("other_app", "AXFrontmost", True)
+    assert "Released" in editor.switch_app("")
+    assert "Demo" in editor.switch_app(EDITOR, title, launch=True)
+    assert launch.call_count == 2
+    assert editor._focused_window() == "second"
+
+
+def test_window_limit_never_evicts_a_known_document(editor, monkeypatch):
+    monkeypatch.setattr("src.backends.macos._MAX_BOUND_WINDOWS", 2)
+    launch = Mock(return_value=None)
+    monkeypatch.setattr(mac_launch, "launch_if_needed", launch)
+    assert "Second" in editor.switch_app(EDITOR, "Second")
+    with pytest.raises(TargetUnavailable, match="limit"):
+        editor.switch_app("org.example.Other", launch=True)
+    launch.assert_not_called()
+    assert "Demo" in editor.switch_app(EDITOR, "Demo")
+    assert "Released" in editor.switch_app("")
+    assert "Second" in editor.switch_app(EDITOR, "Second", launch=True)
+    launch.assert_called_once()

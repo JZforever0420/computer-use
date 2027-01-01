@@ -156,3 +156,46 @@ def test_progress_reaches_model_without_reading_another_field(session):
     result = server._mac_replan(a, "UNVERIFIED: interrupted")
     assert "confirmed prefix 2/5" in result and "Read-only" in result
     assert not server._snapshot.elements
+
+
+@pytest.fixture
+def keypad(session, monkeypatch):
+    """The calculator exposed two valid, adjacent refs. Only one was intended."""
+    backend, agent, _, _ = session
+    controls = Observation(elements=[
+        Element(id="e19", name="All Clear", role="AXButton", actions=["press"]),
+        Element(id="e20", name="Per cent", role="AXButton", actions=["press"]),
+        Element(id="e21", name="附带明细", role="AXCheckBox", actions=["press"]),
+    ])
+    backend.invoke = Mock()
+    agent.view.read = Mock(return_value=(controls, "buttons"))
+    monkeypatch.setattr(server, "_snapshot", controls)
+    return backend
+
+
+@pytest.mark.parametrize("kwargs", [
+    dict(kind="click", target="e20"),
+    dict(kind="click", target="e20", control_name="All Clear"),
+    dict(kind="click", target="e21", control_name="Per cent", force=True),
+    dict(kind="click", target="e19", control_name="Clear"),
+    dict(action_json=Action(kind="invoke_element", element_id="e20")),
+])
+def test_button_ref_needs_the_intended_label_before_any_press(keypad, kwargs):
+    result = server.act(**kwargs)
+    assert result.startswith("NOT EXECUTED") and "REPLAN" in result
+    keypad.invoke.assert_not_called()
+    assert not server._arm.called
+    assert server.act(kind="click", target="All Clear").startswith("executed")
+    keypad.invoke.assert_called_once_with("e19")
+
+
+def test_matching_button_ref_and_caption_permit_just_one_press(keypad):
+    assert server.act(kind="click", target="e19", control_name="All Clear").startswith("executed")
+    assert "NOT EXECUTED" in server.act(kind="click", target="e19", control_name="All Clear")
+    keypad.invoke.assert_called_once_with("e19")
+
+
+def test_matching_name_never_substitutes_for_a_frame_point(session):
+    backend, _, _, args = session
+    assert "NOT EXECUTED" in server.act(**args, control_name="All Clear")
+    assert backend.clicks == 0
