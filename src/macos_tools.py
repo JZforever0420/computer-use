@@ -135,10 +135,37 @@ def _tiles(image, near=None):
     }
 
 
+def focus_before_read(backend):
+    """Pin focus across an optional observation without granting any input."""
+    if hasattr(backend, "observe_focus"):
+        try:
+            return backend.focus_token()
+        except InterruptedError:
+            raise
+        except Exception:
+            pass
+    return None
+
+
 class _MacFrames(VisionFrames):
     # A canvas can expose identical AX focus and style controls for a node
     # and its connector. A successful click proves neither selection.
     pending_click = None
+    automatic_frame = ""
+
+    def focus_feedback(self, agent, expected, observe_focus):
+        # Cropping must not silently read controls outside the requested area.
+        if observe_focus and expected is not None:
+            state = self._current(agent.backend, self.last_id)
+            if (isinstance(state.identity, tuple) and len(state.identity) == 2
+                    and state.identity[1] == state.bounds):
+                if agent.backend.focus_token() != expected:
+                    raise WindowBindingLost("Focus changed during capture.")
+                evidence = observe_focus(agent, expected)
+                if agent.backend.focus_token() != expected:
+                    raise WindowBindingLost("Focus changed after capture.")
+                return evidence
+        return "Use observe(mode='tree') to verify focus before keys or typing."
 
     def after_input(self, action, target):
         if action.kind == "click" and target is not None:
@@ -146,10 +173,10 @@ class _MacFrames(VisionFrames):
         elif action.kind not in ("move", "wait", "scroll"):
             self.pending_click = None
 
-    def check_deletion(self, backend, action):
+    def check_deletion(self, backend, action, *, confirmed_frame=""):
         if not self.pending_click or action.kind != "key":
             return
-        if len(action.keys) != 1 or action.keys[0].lower() not in ("delete", "del", "backspace"):
+        if not any(k.lower() in ("delete", "del", "backspace") for k in action.keys):
             return
         identity, point = self.pending_click
         message = (
@@ -159,6 +186,10 @@ class _MacFrames(VisionFrames):
         )
         try:
             state = self._current(backend, self.last_id)
+            # Auto-returned images need an explicit acknowledgement by the
+            # caller. A fresh standalone vision is still valid as before.
+            if self.automatic_frame == state.id and confirmed_frame != state.id:
+                raise TargetUnavailable(message)
             left, top, w, h = state.bounds
             x, y = point[0] - left, point[1] - top
             if (identity != state.identity or not state.tiles
@@ -203,9 +234,10 @@ class _FramePoint:
         if reason:
             raise TargetUnavailable(f"{self.endpoint} {reason} changed during hover. No press.")
 
-    def check_hover_view(self, backend):
-        """Allow a new observation of a revealed handle, never authorize the press."""
-        if self.destination is None or backend.position() != self.center:
+    def check_hover_view(self, backend, cursor=None):
+        """Check both endpoints. A pre-motion refusal keeps the original pointer."""
+        expected = self.center if cursor is None else cursor
+        if self.destination is None or backend.position() != expected:
             raise TargetUnavailable("Pointer moved before feedback.")
         for item in (self, self.destination):
             # pointer_identity checks occlusion. A changed hit within the same
@@ -216,8 +248,17 @@ class _FramePoint:
                     or any(k not in now or k not in item.identity or now[k] != item.identity[k]
                            for k in ("window", "focus"))):
                 raise TargetUnavailable("Window or focus changed before feedback.")
-        if backend.position() != self.center:
+        if backend.position() != expected:
             raise TargetUnavailable("Pointer moved during feedback.")
+
+
+class DragImageChanged(TargetUnavailable):
+    """Both endpoints are pinned, but the pixels changed before any motion."""
+
+    def __init__(self, reason, start, cursor):
+        super().__init__(reason)
+        self.start = start
+        self.cursor = cursor
 
 
 def frame_action(agent, frames, frame, point, kind, description, end_point=None, amount=0):
@@ -264,11 +305,16 @@ def frame_action(agent, frames, frame, point, kind, description, end_point=None,
     check_window(backend, state.identity)
     if (*origin, *image.size) != state.bounds:
         raise TargetUnavailable("Frame geometry changed.")
+    changed = None
     for item in targets:
         x, y = item.center
         current = _tiles(image, (x - origin[0], y - origin[1]))
-        if not current or any(state.tiles.get(k) != v for k, v in current.items()):
-            raise TargetUnavailable(f"{item.endpoint} changed since the image. Inspect a new frame.")
+        if not current:
+            raise TargetUnavailable("No image evidence at target.")
+        if any(state.tiles.get(k) != v for k, v in current.items()):
+            changed = f"{item.endpoint} changed since the image."
+            if kind != "drag":
+                raise TargetUnavailable(changed)
         if pointer_identity(backend, item.center) != item.identity:
             raise TargetUnavailable(f"{item.endpoint} identity changed before motion.")
     frames._current(backend, frame)
@@ -276,6 +322,8 @@ def frame_action(agent, frames, frame, point, kind, description, end_point=None,
         raise TargetUnavailable("Pointer or focus changed during drag lookup.")
     label = " ".join([description, *(item.label for item in targets)]).strip()
     start = replace(targets[0], label=label, destination=targets[1] if kind == "drag" else None)
+    if changed:
+        raise DragImageChanged(changed, start, cursor)
     return Action(kind=kind, x=start.center[0], y=start.center[1], amount=amount), start
 
 
@@ -390,6 +438,7 @@ def refresh_controls(agent, window):
 
 def register(
     mcp, get_agent, reset_snapshot, config, *, arm=None, disarm=None, reading=None, finish=None,
+    observe_focus=None,
 ):
     frames = _MacFrames(fingerprint=_tiles, image_hint=_visual_hints)
 
@@ -408,7 +457,8 @@ def register(
         Otherwise use its exact full title if known or if there are several windows.
         Reselecting without a title or with the same title restores the original
         window identity. Never release to bypass a failed recovery.
-        No file paths, URLs, commands, typing or screen capture. Observe before input.
+        No file paths, URLs, commands, typing or screen capture. Verify the
+        returned focus or observe if insufficient. Use the title on the first lookup.
         Optional position moves only the already selected front window within its
         current display. left, right or center preserve size. restore moves it
         back. This cannot launch an app or manipulate other windows.
@@ -439,9 +489,11 @@ def register(
                 agent.overlay.activity("调整窗口" if position else "切换窗口", busy=True)
             if position:
                 return agent.backend.reposition(position, bundle_id=bundle_id, title=title)
-            if launch:
-                return agent.backend.switch_app(bundle_id, title, launch=True)
-            return with_progress(agent.backend, agent.backend.switch_app(bundle_id, title))
+            options = {"launch": True} if launch else {}
+            if observe_focus:
+                options["focus_observer"] = lambda field: observe_focus(agent, field, report_empty=True)
+            result = agent.backend.switch_app(bundle_id, title, **options)
+            return result if launch else with_progress(agent.backend, result)
         except InterruptedError as exc:
             return f"STOPPED: {exc}. Wait for the user's instruction."
         except (TargetUnavailable, WindowBindingLost) as exc:
@@ -511,17 +563,22 @@ def register(
                 if region is None:
                     raise ValueError("Provide a region within the previous frame to zoom.")
                 region = frames.map_region(backend, frame, region)
+            expected = focus_before_read(backend) if observe_focus and region is None else None
             info, data = frames.capture(
                 backend, region=region, grid=grid, max_side=max_side, source_frame=frame or None,
                 hints=False,
             )
+            focus = frames.focus_feedback(agent, expected, observe_focus)
+            frames._current(backend, frames.last_id)
             if title and not backend.window_matches(title):
                 raise WindowBindingLost("Window changed. Image discarded.")
             agent._wait(0)
         except InterruptedError:
+            reset_snapshot()
             frames.clear()
             return ["STOPPED: wait for user instruction."]
         except (RuntimeError, ValueError, OSError, ImportError) as exc:
+            reset_snapshot()
             frames.clear()
             return [f"No image returned ({type(exc).__name__}). REPLAN: verify the original "
                     "window with switch_app and observe(mode='tree'). For a stale frame "
@@ -529,10 +586,11 @@ def register(
         info += ("\nUse your own judgment. For a visible target missed by local tools, "
                  "act with this frame, image point=[x,y] and target description. "
                  "One move, click, scroll (add amount) or same-window drag (add end_point=[x,y]). "
-                 "For small targets try grid=true. Before keys use observe(mode='tree') to verify focus.")
+                 "For small targets try grid=true. Prefer next_frame=true to inspect the result "
+                 "without a separate vision call.\n" + focus)
         if frames.pending_click:
             info += (" Before deleting a clicked object, verify its selection handles in this "
-                     "image and use observe(mode='tree') to confirm focus.")
+                     "image and confirm the intended focus.")
         return [info, Image(data=data, format="png")]
 
     return frames

@@ -334,8 +334,34 @@ def _plan_buttons(agent, labels):
     return actions
 
 
-def _mac_next_frame(agent, previous, window, result, *, hover=None):
+def _mac_focus(agent, expected, *, keyboard_only=False, report_empty=False):
+    """Publish new AX evidence only after a read or a completed operation."""
+    global _snapshot
+    _reset_snapshot(agent)
+    if expected is None:
+        return "Focus unavailable. Use observe(mode='tree') before keys or typing."
+    try:
+        role, field, empty = agent.backend.observe_focus(expected, keyboard_only=keyboard_only)
+        agent.backend.require_key_focus()
+        agent._wait(0)
+        message = f"Fresh AX focus: {role}."
+        if field is not None and not keyboard_only:
+            _snapshot = Observation(elements=[field])
+            message += f" Focused field {field.id} @ {field.bounds} (desktop points) for type."
+            if report_empty and empty is not None:
+                message += f" Focused text field empty={empty}."
+        return message + " Verify the intended focus. No extra observe needed for a key."
+    except InterruptedError:
+        _reset_snapshot(agent)
+        raise
+    except Exception:  # A missing focus hint must not turn success into a retry.
+        _reset_snapshot(agent)
+        return "Focus unconfirmed. Reassess with observe(mode='tree') before keys or typing."
+
+
+def _mac_next_frame(agent, previous, window, result, *, hover=None, cursor=None, include_focus=True):
     """Return evidence for the next decision. Never issue or replay input."""
+    from .macos_tools import focus_before_read
     from .vision_frames import check_window
 
     backend = agent.backend
@@ -348,12 +374,17 @@ def _mac_next_frame(agent, previous, window, result, *, hover=None):
         if window and not backend.window_matches(window):
             raise RuntimeError("Window title changed")
         if hover is not None:
-            hover.check_hover_view(backend)
+            hover.check_hover_view(backend, cursor)
             agent._wait(0)
 
     try:
-        agent._wait(0.12)
+        # Allow the renderer to replace its drag preview before returning the
+        # image. This is interruptible and never delays a held mouse button.
+        agent._wait(0.32 if result.startswith("executed: drag") else 0.16)
         guard()
+        if include_focus:
+            _reset_snapshot(agent)
+        expected = focus_before_read(backend) if include_focus and hover is None else None
         info, data = _mac_frames.capture(
             backend, region=previous.bounds, max_side=max(previous.size), hints=False
         )
@@ -365,9 +396,16 @@ def _mac_next_frame(agent, previous, window, result, *, hover=None):
         if hover is not None:
             info += (" Inspect both endpoints and any handles revealed on hover. "
                      "Decide again from this image.")
-        info += " Use observe(mode='tree') before keyboard shortcuts to confirm focus."
+        elif include_focus:
+            info += "\n" + _mac_frames.focus_feedback(agent, expected, _mac_focus)
+            guard()
+        _mac_frames.automatic_frame = current.id
+        if _mac_frames.pending_click:
+            info += " Before Delete inspect selection, then include this frame and next_frame=true in the key call."
+        info += " This is the new image. Inspect it now. Only wait or retake if still changing or unclear."
         return [result + "\n" + info, Image(data=data, format="png")]
     except Exception as exc:
+        _reset_snapshot(agent)
         _mac_frames.clear()
         if hover is not None:
             if isinstance(exc, InterruptedError) or agent._stop_reason():
@@ -375,7 +413,7 @@ def _mac_next_frame(agent, previous, window, result, *, hover=None):
             return _mac_replan(agent, result, window, refresh=False)
         advice = ("STOPPED: wait for user instruction."
                   if isinstance(exc, InterruptedError) or agent._stop_reason()
-                  else "Inspect the original window before continuing.")
+                  else "REPLAN: inspect the original window before continuing.")
         return result + "\nNo image returned. Do not replay. " + advice
 
 
@@ -416,7 +454,7 @@ def act(
     inspect vision and pass kind=click or move, frame, point=[x,y] in the latest
     image's pixels and a target description. For a same-window Mac drag use
     kind=drag, frame, point=[x,y], end_point=[x,y] and target describing both
-    endpoints. For single clicks on frames omit gesture and next_frame.
+    endpoints. Frame clicks are single only. Omit gesture.
     One gesture per frame. Inspect the result before continuing.
     REPLAN means reconsider using fresh evidence,
     not a request for manual approval. Do not replay an uncertain action.
@@ -424,8 +462,11 @@ def act(
     omit target and pass one chord in keys (e.g. ["command","f"] on macOS).
     scroll takes target and amount. On Mac a frame point on the visible pane
     also works for scroll, with positive amount down, negative up.
-    For Mac frame drag or scroll, next_frame=true returns a fresh usable frame
-    of the same area with the result. A refused drag may include a new hover
+    For visual work on Mac prefer next_frame=true for frame clicks, moves,
+    drags and scrolls. Inspect this updated image directly. A key can also
+    request next_frame=true with the latest frame and no point, after checking
+    focus. Fresh AX focus is a new observation. Reuse it if it confirms the
+    intended field, without a redundant tree call. A refused drag may include a new hover
     view for REPLAN. Inspect the result. A line touching a shape does not
     prove it is attached.
     wait takes seconds. window guards a title
@@ -440,8 +481,10 @@ def act(
         return f"STOPPED: {reason}. Wait for the user's instruction."
     if _interaction and _interaction.mouse.held:
         return "Finish the active gesture with gesture(action='up')."
-    if next_frame and (sys.platform != "darwin" or not frame or kind not in ("drag", "scroll")):
-        return "NOT EXECUTED: next_frame requires a Mac frame drag or scroll."
+    if next_frame and (sys.platform != "darwin" or not frame
+                       or kind not in ("click", "move", "drag", "scroll", "key")):
+        return ("NOT EXECUTED: next_frame requires a current Mac frame. For a key "
+                "without one, verify focus and omit next_frame. Do not reuse an expired frame.")
     if verify and not agent.view.enabled:
         return "Visual feedback is disabled. Retry without verify."
     if window.strip() and not agent.backend.window_matches(window.strip()):
@@ -464,7 +507,21 @@ def act(
         previous_surface = agent.backend.observed_surface()
     frame_target = None
     previous_frame = None
-    if frame or point is not None or end_point is not None or kind == "drag":
+    # A key can request the same image area as feedback. It still needs an
+    # independent, already observed focus. Do not read or repair focus here.
+    key_view = next_frame and kind == "key"
+    if key_view:
+        if (_mac_frames is None or point is not None or end_point is not None or target
+                or buttons is not None or action_json is not None or force or text is not None
+                or amount or seconds != 1 or not keys or expect_label or expect_region is not None):
+            return "NOT EXECUTED: use one key chord, frame and next_frame without other input."
+        if not agent.view.enabled or not _config.agent.vision:
+            return "NOT EXECUTED: image capture disabled."
+        try:
+            previous_frame = _mac_frames._current(agent.backend, frame)
+        except (RuntimeError, OSError, ValueError) as exc:
+            return _mac_replan(agent, f"NOT EXECUTED: {exc} Inspect a new vision frame.", window)
+    if not key_view and (frame or point is not None or end_point is not None or kind == "drag"):
         if sys.platform != "darwin" or _mac_frames is None:
             return "NOT EXECUTED: this action requires a Mac vision frame."
         if (not frame or point is None or buttons is not None or action_json is not None
@@ -473,7 +530,7 @@ def act(
                 or expect_label or expect_region is not None or is_ref(target.strip())):
             return _mac_replan(agent, "NOT EXECUTED: do not combine a frame point with "
                                "a ref, gesture, force, other input or an OCR guard.", window)
-        from .macos_tools import frame_action
+        from .macos_tools import DragImageChanged, frame_action
 
         try:
             if next_frame:
@@ -483,6 +540,15 @@ def act(
             action, frame_target = frame_action(
                 agent, _mac_frames, frame, point, kind, target, end_point, amount
             )
+        except DragImageChanged as exc:
+            if previous_frame is None:
+                return _mac_replan(agent, f"NOT EXECUTED: {exc} Inspect a new vision frame.", window)
+            with _mac_reading(agent, "重新观察"):
+                return _mac_next_frame(
+                    agent, previous_frame, window.strip(),
+                    f"NOT EXECUTED: {exc} REPLAN: no motion or press.",
+                    hover=exc.start, cursor=exc.cursor,
+                )
         except (RuntimeError, OSError, ValueError, TypeError) as exc:
             return _mac_replan(agent, f"NOT EXECUTED: {exc} Inspect a new vision frame.", window)
         _snapshot = Observation(source="visual")
@@ -594,7 +660,8 @@ def act(
         expired_frame = ""
         if _mac_frames and actions[0].kind != "wait":
             try:
-                _mac_frames.check_deletion(agent.backend, actions[0])
+                _mac_frames.check_deletion(agent.backend, actions[0],
+                                           confirmed_frame=frame if key_view else "")
             except TargetUnavailable as exc:
                 return _mac_replan(agent, f"NOT EXECUTED: {exc}", window, refresh=False)
             _mac_frames.clear()
@@ -602,6 +669,11 @@ def act(
             # A failed lookup produced no input. Keep a valid frame for a visual alternative.
             expired_frame = getattr(_interaction.frames, "last_id", "")
             _interaction.frames.clear()
+        typing_focus = None
+        if sys.platform == "darwin" and kind == "type":
+            from .macos_tools import focus_before_read
+
+            typing_focus = focus_before_read(agent.backend)
         focus = tab_focus(agent.backend, actions[0].keys if actions[0].kind == "key" else None)
         for index, action in enumerate(actions):
             record = agent.perform(
@@ -665,15 +737,16 @@ def act(
             result += " " + record.feedback
         if frame_target and action.kind == "click":
             result += (" Click only. A style panel does not identify the selection. "
-                       "Before Delete, check selection handles with vision then observe focus.")
+                       "Before Delete, inspect selection handles in a post-click image and verify focus.")
         if sys.platform == "darwin" and action.kind == "type":
-            result += " Refs expired. Do not retype. For further input, observe again and send only the remaining text in one type call."
+            result += (" Refs expired. Do not retype. For more text, inspect the field first. "
+                       "For a key now omit frame and next_frame.")
             if "readback unconfirmed" in result:
                 result += " REPLAN: check this field with vision before deciding what remains."
         result += tab_feedback(agent.backend, focus, agent._wait)
         if expired_frame:
             result += f" Frame {expired_frame} expired after input."
-        feedback = action_json is None and kind in ("click", "set_value")
+        feedback = action_json is None and kind in ("click", "set_value") and not next_frame
         if before or check.strip() or feedback:
             try:
                 agent._wait(0.12)
@@ -701,7 +774,22 @@ def act(
                 if sys.platform == "darwin":
                     return _mac_replan(agent, result, window, refresh=False)
         if previous_frame is not None:
-            return _mac_next_frame(agent, previous_frame, window.strip(), result)
+            return _mac_next_frame(agent, previous_frame, window.strip(), result,
+                                   include_focus=not check.strip())
+        if (sys.platform == "darwin" and not check.strip() and not force
+                and hasattr(agent.backend, "observe_focus")
+                and (kind == "key" or (kind == "type" and typing_focus is not None
+                                      and "verified by field readback" in (record.feedback or "")))):
+            from .macos_tools import focus_before_read
+
+            try:
+                if kind == "key":
+                    agent._wait(0.12)
+                current = typing_focus if kind == "type" else focus_before_read(agent.backend)
+                result += "\n" + _mac_focus(agent, current, keyboard_only=kind == "type")
+            except InterruptedError:
+                _reset_snapshot(agent)
+                return result + " STOPPED after dispatch. Wait for user instruction."
         return result + _rename_hint(agent, window)
     finally:
         if not quiet_wait and sys.platform == "darwin":
@@ -757,7 +845,7 @@ elif sys.platform == "darwin":
 
     _mac_frames = register(
         mcp, lambda: _get_agent(), _reset_snapshot, _config, arm=_arm_cross, disarm=_mac_idle,
-        reading=_mac_reading, finish=_mac_finish,
+        reading=_mac_reading, finish=_mac_finish, observe_focus=_mac_focus,
     )
 
 
