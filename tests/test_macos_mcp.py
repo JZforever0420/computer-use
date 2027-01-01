@@ -235,3 +235,40 @@ def test_mac_type_uses_one_field_and_expires_its_ref(tmp_path, monkeypatch):
     assert "Stale" in mcp_server.act(kind="type", target="e2", text=text)
     backend.type_text.assert_called_once_with(text, element_id="e2")
     assert text not in (tmp_path / "audit.jsonl").read_text()
+
+
+def test_mac_tool_launch_is_explicit_and_does_not_accept_a_string(tmp_path):
+    server = FastMCP("test")
+    backend = Mock(spec=["begin_switch", "switch_app"])
+    backend.switch_app.return_value = "Launched."
+    agent = Agent(backend=backend, output_dir=tmp_path)
+    macos_tools.register(server, lambda: agent, Mock(), Config())
+    params = {"bundle_id": "com.apple.TextEdit"}
+    with pytest.raises(ToolError):
+        asyncio.run(server.call_tool("switch_app", {**params, "launch": "false"}))
+    backend.switch_app.assert_not_called()
+    result = asyncio.run(server.call_tool("switch_app", {**params, "launch": True}))
+    assert result[1]["result"] == "Launched."
+    backend.switch_app.assert_called_once_with("com.apple.TextEdit", "", launch=True)
+
+
+def test_implicit_mac_field_and_legacy_ids_share_current_observation(monkeypatch, tmp_path):
+    from src.models import Element, Observation
+
+    backend = Mock(spec=["type_text", "click", "check_foreground"])
+    backend.type_text.return_value = "verified by field readback"
+    agent = Agent(backend=backend, output_dir=tmp_path)
+    field = Element(id="e2", role="AXTextArea", focused=True, actions=["set_value"])
+    monkeypatch.setattr(mcp_server, "_snapshot", Observation(elements=[field]))
+    monkeypatch.setattr(mcp_server, "_get_agent", lambda: agent)
+    monkeypatch.setattr(mcp_server, "_arm", Mock())
+    monkeypatch.setattr(mcp_server, "_armed_until", 0)
+    monkeypatch.setattr(mcp_server, "sys", SimpleNamespace(platform="darwin"))
+    assert "verified" in mcp_server.act(kind="type", text="demo")
+    result = mcp_server.act(action_json=Action(kind="type", element_id="e2", text="demo"))
+    assert result.startswith("NOT EXECUTED") and "REPLAN" in result
+    assert "REPLAN" in mcp_server.act(action_json=Action(kind="click", x=20, y=10))
+    backend.type_text.assert_called_once_with("demo", element_id="e2")
+    backend.click.assert_not_called()
+    agent.stop_event.set()
+    assert "STOPPED" in mcp_server.act(kind="type", text="more")

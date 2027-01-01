@@ -611,3 +611,212 @@ def test_switch_bypasses_stale_workspace_only_when_target_is_really_frontmost(ma
     assert not mac.window_matches("Demo")
     with pytest.raises(WindowBindingLost):
         mac.snapshot()
+
+
+@pytest.mark.parametrize("case", ["cold", "running", "pid", "timeout", "race", "stop", "title"])
+def test_cold_start_is_single_and_pinned(mac, running_editor, monkeypatch, case):
+    from src.backends import mac_launch
+
+    bundle_id = "com.apple.TextEdit"
+    lookup = running_editor.runningApplicationsWithBundleIdentifier_
+    running = lookup.return_value[0]
+    running.isFinishedLaunching.return_value = True
+    running.bundleURL.return_value = "verified-url"
+    workspace = Mock()
+    config = Mock()
+    monkeypatch.setattr(sys.modules["AppKit"], "NSWorkspace", SimpleNamespace(
+        sharedWorkspace=lambda: workspace), raising=False)
+    monkeypatch.setattr(sys.modules["AppKit"], "NSWorkspaceOpenConfiguration",
+                        SimpleNamespace(configuration=lambda: config), raising=False)
+    monkeypatch.setattr(mac_launch, "_installed_url", Mock(return_value="verified-url"))
+    api = mac._as
+    dispatched = workspace.openApplicationAtURL_configuration_completionHandler_
+
+    def open_app(url, options, completion):
+        assert url == "verified-url" and options is config
+        api.nodes["root"]["AXFocusedApplication"] = "app"
+        lookup.side_effect = None
+        if case == "timeout":
+            return
+        if case == "pid":
+            lookup.return_value = [Mock(wraps=running)]
+            lookup.return_value[0].processIdentifier.return_value = 77
+        completion(running, None)
+
+    dispatched.side_effect = open_app
+    if case != "running":
+        lookup.side_effect = [[], [running] if case == "race" else [], *[[running]] * 6]
+    if case == "timeout":
+        monkeypatch.setattr(mac_launch, "time", SimpleNamespace(monotonic=Mock(side_effect=[0, 9])))
+    if case == "stop":
+        mac.stop_check = Mock(side_effect=[None, "stopped"])
+        with pytest.raises(InterruptedError):
+            mac.switch_app(bundle_id, launch=True)
+        dispatched.assert_not_called()
+        return
+    if case in ("timeout", "pid"):
+        with pytest.raises(TargetUnavailable, match="launch|Launch"):
+            mac.switch_app(bundle_id, launch=True)
+        with pytest.raises(WindowBindingLost):
+            mac.check_foreground()
+    else:
+        result = mac.switch_app(bundle_id, launch=True)
+        assert "empty=True" in result
+        assert result.startswith("Launched.") == (case not in {"running", "race"})
+        if case == "title":
+            api.nodes["window"]["AXTitle"] = "Another document"
+            with pytest.raises(WindowBindingLost):
+                mac.snapshot()
+    if case in {"running", "race"}:
+        dispatched.assert_not_called()
+    else:
+        dispatched.assert_called_once()
+        config.setCreatesNewApplicationInstance_.assert_called_once_with(False)
+        config.setAllowsRunningApplicationSubstitution_.assert_called_once_with(False)
+        api.AXUIElementSetAttributeValue.assert_not_called()
+    api.CGEventPost.assert_not_called()
+
+
+@pytest.mark.parametrize("bundle_id", [
+    "file:///Applications/Demo.app", "/tmp/Test.app", "com.demo.App --flag",
+    "com.demo;anything", "com.tencent.xinWeChat", "com.example.one",
+])
+def test_cold_start_rejects_invalid_or_ambiguous_installations(mac, running_editor, monkeypatch, bundle_id):
+    from src.backends import mac_launch
+
+    workspace = Mock()
+    running_editor.runningApplicationsWithBundleIdentifier_.return_value = []
+    monkeypatch.setattr(sys.modules["AppKit"], "NSWorkspace", SimpleNamespace(
+        sharedWorkspace=lambda: workspace), raising=False)
+    monkeypatch.setattr(sys.modules["AppKit"], "NSWorkspaceOpenConfiguration", Mock(), raising=False)
+    urls = [Mock() for _ in range(2)]
+    for item, name in zip(urls, ["One", "Two"]):
+        item.path.return_value = f"/Applications/{name}.app"
+    workspace.URLsForApplicationsWithBundleIdentifier_.return_value = urls
+    bundle = Mock()
+    bundle.bundleIdentifier.return_value = "com.example.one"
+    bundle.objectForInfoDictionaryKey_.return_value = "APPL"
+    monkeypatch.setitem(sys.modules, "Foundation", SimpleNamespace(
+        NSBundle=SimpleNamespace(bundleWithURL_=lambda url: bundle)))
+    monkeypatch.setattr(mac_launch.Path, "resolve", lambda p: p)
+    with pytest.raises(TargetUnavailable):
+        mac.switch_app(bundle_id, launch=True)
+    workspace.openApplicationAtURL_configuration_completionHandler_.assert_not_called()
+
+
+def test_switch_rechecks_identity_before_dispatch(mac, running_editor):
+    old = mac._select_running_window
+    running, app, window = old("com.apple.TextEdit", "")
+    mac._select_running_window = Mock(side_effect=[
+        (running, app, window), (running, app, "other_window"),
+    ])
+    with pytest.raises(TargetUnavailable, match="changed"):
+        mac.switch_app("com.apple.TextEdit")
+    mac._as.AXUIElementSetAttributeValue.assert_not_called()
+    mac._as.AXUIElementPerformAction.assert_not_called()
+
+
+@pytest.mark.parametrize("when", ["before_request", "before_post", "protected", "secure_role"])
+def test_key_rechecks_observed_focus(mac, when):
+    mac.snapshot()
+    mac.require_key_focus()
+    nodes = mac._as.nodes
+    if when == "before_request":
+        nodes["app"]["AXFocusedUIElement"] = "button"
+    elif when == "before_post":
+        mac._gui.failSafeCheck.side_effect = lambda: nodes["app"].update(AXFocusedUIElement="button")
+    elif when == "secure_role":
+        nodes["field"]["AXRole"] = "AXSecureTextField"
+    else:
+        nodes["field"]["AXProtectedContent"] = True
+    with pytest.raises(TargetUnavailable, match="focus"):
+        mac.press(["cmd", "a"])
+    mac._as.CGEventPost.assert_not_called()
+    mac._gui.press.assert_not_called()
+
+
+def test_scroll_rechecks_same_window_control_after_hover(mac):
+    from src.models import Action
+
+    wire_pointer(mac)
+    target = mac.snapshot()[2]
+    action = Action(kind="scroll", x=190, y=90, amount=2, element_id=target.id)
+    mac.scroll_target(action, None, None)
+    mac._gui.scroll.assert_called_once_with(-2)
+    mac._gui.scroll.reset_mock()
+    mac.move_to = lambda *_: mac._as.nodes["button"].update(AXDescription="Different")
+    with pytest.raises(TargetUnavailable, match="changed"):
+        mac.scroll_target(action, None, None)
+    mac._gui.scroll.assert_not_called()
+
+
+def test_replan_refreshes_only_original_window_and_redacts_values(mac, tmp_path, monkeypatch):
+    from src import mcp_server as server
+    from src.agent import Agent
+
+    agent = Agent(backend=mac, output_dir=tmp_path)
+    monkeypatch.setattr(server, "_get_agent", lambda: agent)
+    monkeypatch.setattr(server, "sys", SimpleNamespace(platform="darwin"))
+    monkeypatch.setattr(server, "_arm", Mock())
+    monkeypatch.setattr(server, "_armed_until", 0)
+    monkeypatch.setattr(server, "_snapshot", mac.observe())
+    previous = server._snapshot.elements[1].id
+    mac._as.nodes["field"].update(AXValue="private value", AXFocused=False)
+    mac._as.nodes["app"]["AXFocusedUIElement"] = "button"
+    mac._as.nodes["button"]["AXFocused"] = True
+    result = server.act(kind="type", target=previous, text="original request")
+    assert "REPLAN: fresh controls" in result and "private value" not in result
+    assert "保存" in result and "focused" in result
+    assert previous not in {el.id for el in server._snapshot.elements}
+    mac._as.CGEventPost.assert_not_called()
+    mac._as.nodes["unrelated"] = {"AXTitle": "Other"}
+    mac._as.nodes["app"]["AXFocusedWindow"] = "unrelated"
+    result = server.act(kind="key", keys=["cmd", "a"], window="Demo")
+    assert "REPLAN" in result and "保存" not in result and not server._snapshot.elements
+    mac._as.nodes["app"]["AXFocusedWindow"] = "window"
+    with pytest.raises(TargetUnavailable):
+        mac.require_key_focus()
+    assert not any(c.args[:2] == ("unrelated", "AXChildren")
+                   for c in mac._as.AXUIElementCopyAttributeValue.call_args_list)
+    mac._as.CGEventPost.assert_not_called()
+
+
+def test_input_preserves_draft_changed_after_observation(mac):
+    node = mac._as.nodes["field"]
+    node["AXNumberOfCharacters"] = 0
+    ref = mac.snapshot()[1].id
+    node.update(AXValue="new draft", AXNumberOfCharacters=9)
+    with pytest.raises(TargetUnavailable, match="length changed"):
+        mac.type_text("do not append", ref)
+    with pytest.raises(TargetUnavailable, match="length changed"):
+        mac.set_value(ref, "do not replace")
+    mac._as.AXUIElementSetAttributeValue.assert_not_called()
+    mac._as.CGEventPost.assert_not_called()
+
+
+def test_mac_refresh_preserves_full_labels_for_safety(mac, tmp_path):
+    from src.agent import Agent
+    from src.macos_tools import refresh_controls
+    from src.models import Action
+
+    mac._as.nodes["button"]["AXDescription"] = "Label " * 20 + "删除"
+    agent = Agent(backend=mac, output_dir=tmp_path)
+    mac.snapshot()
+    refreshed, text = refresh_controls(agent, "Demo")
+    assert "删除" not in text
+    button = next(e for e in refreshed.elements if e.role == "AXButton")
+    result = agent.perform(Action(kind="invoke_element", element_id=button.id), refreshed)
+    assert not result.ok and "blocked by safety" in result.error
+    mac._as.AXUIElementPerformAction.assert_not_called()
+
+
+def test_editor_post_click_returns_a_fresh_focused_ref_without_text(mac, tmp_path):
+    from src.agent import Agent
+
+    mac._as.nodes["field"]["AXValue"] = "do not echo"
+    agent = Agent(backend=mac, output_dir=tmp_path)
+    first, _ = agent.view.read("tree")
+    old = first.elements[1]
+    after, text = agent.view.changes(origin=old)
+    assert len(after.elements) == 1 and after.elements[0].id != old.id
+    assert after.elements[0].id in text and "focused" in text and "do not echo" not in text
