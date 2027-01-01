@@ -308,6 +308,7 @@ async def run(entry, *, measure=False):
                 await expect(count=3)
                 print("PASS wrong-window guard prevented any extra click")
                 if measure:
+                    await call("observe", mode="tree", query="Second entry")
                     await call("act", kind="key", keys=["cmd", "a"])
                     await expect(front=True, count=3, first=True, second=True, selected_all=True)
                     partial = await session.call_tool("act", {
