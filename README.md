@@ -24,7 +24,23 @@ macOS 提供 `observe`、`act`、`vision`、`request_access` 四个直接工具�
 
 `observe(mode="tree")` 可在不截屏的情况下读取前台控件。`vision` 只采集前台窗口所在的可见区域，可能包含前方遮挡物，所选模型会收到图片。用 `window` 限制窗口标题，使用 `region` 缩小范围。Mac 桌面坐标按逻辑点计，带图号的局部放大按返回图像的像素计。每次操作前确认目标和焦点。没有暴露可用控件的应用可能无法输入。特定应用的标题、接收人和送达状态需要另行核对。
 
-实机复测用 `.venv/bin/python -m examples.macos_smoke --live --mac-app`。测试 Python 直接入口时省略 `--mac-app`。它会打开独立的 AppKit 窗口，真的移动鼠标、按键、输入、点击和取图，约需数秒。测试只处理带随机标题的临时窗口，结束时关闭它。测试时请勿切换应用。自动测试用 `uv sync --locked --extra dev --inexact` 后运行 `.venv/bin/python -m pytest -q -rs`，详见[实机记录](docs/macos-validation.md)。
+### Mac 的鼠标轨迹与打字节奏
+
+默认启用 `agent.macos_pacing`。移动鼠标、滚动前定位和有可用边界的原生点击会沿轻微弯曲的路径加速再减速。提示光圈跟随真实系统光标。移动期间检查停止信号、焦点、窗口位置和光标位置。按下前重新确认落点与控件。比对悬停位置时优先使用已确认窗口的局部画面，避免误把高亮动画识别为控件变化。
+
+需要逐步显示文字时使用 `act(kind="type", target="已聚焦的输入框", text="你好，Mac。")`。原生选区插入与 Quartz 键盘事件都按组合字符处理文字，遇到空格和标点会停顿。长文本自动分组，计划停顿合计最多 10 秒，实际时间还包括系统调用。焦点改变或中止后先核对输入内容，不自动重发。需要一次替换整个字段时使用 `set_value`。可在本地 `config.json` 的 `agent` 对象把 `macos_pacing` 设为 `false` 后重启 Claude，恢复直接移动和快速输入。
+
+### Mac 实机复测
+
+在 Claude 注册的项目目录运行以下命令。它先核对第三方配置中 `computer` 的命令和参数与本目录的专用应用完全一致，再通过 MCP 启动该应用。无需模型请求。测试只操作随机标题的独立 AppKit 窗口。运行期间会真的点击、输入、按快捷键和取图，请让测试窗口保持前台。
+
+```bash
+.venv/bin/python -m examples.macos_smoke --live --registered --measure
+```
+
+`--measure` 要求开启默认节奏。测试窗口分别记录原生文本变化、键盘事件与窗口内的光标位置，并主动切换焦点来测试中断。输出的 `SAMPLES` 只包含相对毫秒、示例文本长度和窗口内的逻辑坐标。鼠标起点到第一个变化点之间还包括前一次悬停的检查时间。测试独立构建时把 `--registered` 换成 `--mac-app`，两者均省略时测试 Python 入口。省略 `--measure` 可运行基础检查。
+
+本次在 Apple Silicon、macOS 26.6.2 上用已注册的应用连续通过两轮测量，提示层保持开启。两轮都记录到 22 个不同位置、11 次原生文字变化和 8 次键盘输入。全选后验证了选区长度，主动失焦后输入停止，错误窗口未发生额外点击。其他应用的自绘控件仍需单独测试。自动测试用 `uv sync --locked --extra dev --inexact` 后运行 `.venv/bin/python -m pytest -q -rs`。另见[上一版基础实测记录](docs/macos-validation.md)。
 
 卸载时先正常退出 Claude，仅删除上述配置中的 `mcpServers.computer`。如果使用了 `--install-skill`，确认个人技能仍是本项目版本后再移除它。保留其他配置和技能。
 
