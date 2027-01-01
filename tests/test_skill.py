@@ -203,3 +203,13 @@ def test_readonly_wait_preserves_frame_for_fresh_zoom_but_not_press(monkeypatch,
     clear.assert_not_called()
     call("act", kind="set_value", target="标题", text="ok")
     clear.assert_called_once()
+
+
+@pytest.mark.parametrize("kind, guidance", [("key", "focus"), ("wait", "seconds")])
+def test_invalid_target_never_suggests_replacing_the_field(desktop, kind, guidance):
+    d = desktop("form")
+    args = {"keys": ["command", "down"]} if kind == "key" else {"seconds": 0.1}
+    result = call("act", kind=kind, target="e1", **args)
+    assert "NOT EXECUTED" in result and guidance in result
+    assert "omit target" in result and "set_value" not in result
+    assert not d.events and d.captures == 0

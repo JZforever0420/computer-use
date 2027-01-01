@@ -162,3 +162,60 @@ def test_do_not_finish_multi_click_after_interruption():
             SimpleNamespace(backend=b), POINT, TARGET, click=True, wait=stop, gesture="double"
         )
     assert b.clicks == [POINT]
+
+
+@pytest.mark.parametrize("gesture, completed", [("double", 1), ("triple", 2)])
+@pytest.mark.parametrize("platform", ["mac", "windows"])
+@pytest.mark.parametrize("change", ["hit", "window", "focus_only"])
+def test_multiclick_pins_target_but_allows_first_focus_change(gesture, completed, platform, change):
+    b = Pointer(POINT)
+
+    def identity(point):
+        changed = len(b.clicks) >= completed
+        window = 8 if changed and change == "window" else 7
+        hit = 24 if changed and change == "hit" else 23
+        focus = 23 if b.clicks else 11
+        if platform == "mac":
+            return {"window": window, "hit": hit, "focus": focus}
+        gui = (focus, 0, 0, 0, 0)
+        native = (window, 42, 5, (), 144, 2, 144, 144, 22, (5, 42), (), gui)
+        return point, native, hit, focus
+
+    b.pointer_identity = identity
+    view = SimpleNamespace(backend=b)
+    if change == "focus_only":
+        point_and_verify(view, POINT, TARGET, click=True, wait=lambda t: None, gesture=gesture)
+        assert b.clicks == [POINT] * (completed + 1)
+    else:
+        with pytest.raises(RuntimeError, match="Partial gesture.*Do not replay"):
+            point_and_verify(view, POINT, TARGET, click=True, wait=lambda t: None, gesture=gesture)
+        assert b.clicks == [POINT] * completed
+
+
+@pytest.mark.parametrize("change", ["native_hit", "capture"])
+def test_multiclick_rechecks_windows_native_target_without_a_uia_provider(change):
+    b = Pointer(POINT)
+
+    def identity(point):
+        hit = 24 if b.clicks and change == "native_hit" else 22
+        capture = 24 if b.clicks and change == "capture" else 0
+        gui = (23 if b.clicks else 11, capture, 0, 0, 0)
+        native = (7, 42, 5, (), 144, 2, 144, 144, hit, (5, 42), (), gui)
+        return point, native, None, None
+
+    b.pointer_identity = identity
+    with pytest.raises(RuntimeError, match="Partial gesture.*Do not replay"):
+        point_and_verify(
+            SimpleNamespace(backend=b), POINT, TARGET, click=True, wait=lambda t: None, gesture="double"
+        )
+    assert b.clicks == [POINT]
+
+
+def test_triple_click_stops_if_focus_changes_again():
+    b = Pointer(POINT)
+    b.pointer_identity = lambda point: {"window": 7, "hit": 23, "focus": len(b.clicks)}
+    with pytest.raises(RuntimeError, match="Partial gesture.*Do not replay"):
+        point_and_verify(
+            SimpleNamespace(backend=b), POINT, TARGET, click=True, wait=lambda t: None, gesture="triple"
+        )
+    assert b.clicks == [POINT, POINT]

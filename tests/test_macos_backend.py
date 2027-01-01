@@ -354,6 +354,7 @@ def test_rhythm_has_word_and_sentence_pauses_and_bounded_total_delay():
 
 
 @pytest.mark.skipif(sys.platform != "darwin", reason="Cocoa text segmentation")
+@pytest.mark.usefixtures("accept_field_edits")
 def test_mac_pacing_preserves_composed_characters_across_native_and_quartz(mac):
     pieces = ["e\u0301", "🇨🇳", "👩🏽‍💻", "。", "好"]
     text = "".join(pieces)
@@ -396,6 +397,7 @@ def test_partial_ax_edit_is_never_reported_as_not_executed(mac, reason):
     api.CGEventPost.assert_not_called()
 
 
+@pytest.mark.usefixtures("accept_field_edits")
 def test_atomic_replacement_and_opt_out_do_not_stream(mac):
     api = mac._as
     api.AXUIElementIsAttributeSettable.side_effect = lambda *a: (0, True)
@@ -820,3 +822,211 @@ def test_editor_post_click_returns_a_fresh_focused_ref_without_text(mac, tmp_pat
     after, text = agent.view.changes(origin=old)
     assert len(after.elements) == 1 and after.elements[0].id != old.id
     assert after.elements[0].id in text and "focused" in text and "do not echo" not in text
+
+
+@pytest.fixture
+def accept_field_edits(mac):
+    """Model the caret at the end of a field for the dispatch tests."""
+    field = mac._as.nodes["field"]
+
+    def post(tap, event):
+        if event["down"]:
+            field["AXValue"] += event["s"]
+
+    def write(control, attribute, text):
+        assert control == "field"
+        field["AXValue"] = text if attribute == "AXValue" else field["AXValue"] + text
+        return 0
+
+    mac._as.CGEventPost.side_effect = post
+    mac._as.AXUIElementSetAttributeValue.side_effect = write
+
+
+@pytest.mark.parametrize("stop_after", [1, 2])
+def test_unpaced_quartz_stop_counts_the_last_dispatched_pair(mac, stop_after):
+    mac.paced = False
+    post = mac._as.CGEventPost
+
+    def request_stop(tap, event):
+        if not event["down"] and post.call_count == 2 * stop_after:
+            mac.stop_check = lambda: "stopped"
+
+    post.side_effect = request_stop
+    with pytest.raises(InterruptedError, match=f"Sent {stop_after}/2 .*Do not replay"):
+        mac.type_text("0123456789a")
+    assert [call.args[1]["down"] for call in post.call_args_list] == [True, False] * stop_after
+
+
+@pytest.mark.parametrize("kind", ["type", "set_value"])
+def test_partial_field_readback_is_unverified_and_never_replayed(mac, tmp_path, kind):
+    from src.agent import Agent
+    from src.models import Action
+
+    api = mac._as
+    api.AXUIElementIsAttributeSettable.side_effect = lambda *a: (0, True)
+    agent = Agent(backend=mac, output_dir=tmp_path)
+    obs = mac.observe()
+    field = next(e for e in obs.elements if e.role == "AXTextField")
+
+    def truncate(control, attribute, text):
+        # A text length limit silently drops all but the first two characters.
+        node = api.nodes[control]
+        node["AXValue"] = (node["AXValue"] + text)[:2]
+        return 0
+
+    api.AXUIElementSetAttributeValue.side_effect = truncate
+    result = agent.perform(Action(kind=kind, element_id=field.id, text="abc"), obs)
+    assert not result.ok and result.failure == "unverified"
+    assert "readback mismatch" in result.error and "Do not replay" in result.error
+    assert "ab" not in result.error
+    assert api.AXUIElementSetAttributeValue.call_count == (3 if kind == "type" else 1)
+    api.CGEventPost.assert_not_called()
+
+
+@pytest.mark.parametrize("before,after", [(None, "edit"), ("old", None)])
+def test_missing_insertion_readback_does_not_claim_a_match_or_mismatch(mac, before, after):
+    mac._field_text = Mock(side_effect=[before, after, after, after])
+    mac.paced = False
+    result = mac.type_text("edit")
+    assert "readback unconfirmed" in result and "Do not replay" in result
+    assert "verified by" not in result and "mismatch" not in result
+    assert mac._as.CGEventPost.call_count == 2
+
+
+def test_delayed_selection_readback_retries_only_reads_and_normalizes_newlines(mac):
+    mac.paced = False
+    mac._field_text = Mock(side_effect=["A old B", "A x B", "A x\r\ny B"])
+    assert "verified by field readback" in mac.type_text("x\ny")
+    assert mac._as.CGEventPost.call_count == 2
+
+
+def test_unchanged_selection_is_not_proof_of_insertion(mac):
+    mac._as.nodes["field"]["AXValue"] = "same"
+    mac.paced = False
+    with pytest.raises(RuntimeError, match="Do not replay.*readback unchanged") as error:
+        mac.type_text("same")
+    assert not isinstance(error.value, TargetUnavailable)
+    assert mac._as.CGEventPost.call_count == 2
+
+
+def test_covered_landing_is_not_an_uncertain_press(mac, tmp_path):
+    from src.agent import Agent
+    from src.models import Action
+
+    wire_pointer(mac, lambda: mac._as.nodes["button"].update(AXWindow="cover"))
+    agent = Agent(backend=mac, output_dir=tmp_path)
+    obs = mac.observe()
+    action = Action(kind="invoke_element", element_id=obs.elements[2].id)
+    record = agent.perform(action, obs)
+    assert record.failure == "not_executed" and "covered" in record.error
+    mac._as.AXUIElementPerformAction.assert_not_called()
+    mac._gui.click.assert_not_called()
+
+
+def test_failed_press_remains_uncertain_after_dispatch(mac, tmp_path):
+    from src.agent import Agent
+    from src.models import Action
+
+    wire_pointer(mac)
+    mac._as.AXUIElementPerformAction.return_value = mac._as.kAXErrorCannotComplete
+    agent = Agent(backend=mac, output_dir=tmp_path)
+    obs = mac.observe()
+    record = agent.perform(Action(kind="invoke_element", element_id=obs.elements[2].id), obs)
+    assert record.failure == "unverified"
+    mac._as.AXUIElementPerformAction.assert_called_once()
+    mac._gui.click.assert_not_called()
+
+
+def test_mac_key_cannot_reuse_pre_input_focus(mac, tmp_path, monkeypatch):
+    from src import mcp_server as server
+    from src.agent import Agent
+
+    agent = Agent(backend=mac, output_dir=tmp_path)
+    monkeypatch.setattr(server, "_get_agent", lambda: agent)
+    monkeypatch.setattr(server, "sys", SimpleNamespace(platform="darwin"))
+    monkeypatch.setattr(server, "_arm", Mock())
+    monkeypatch.setattr(server, "_armed_until", 0)
+    monkeypatch.setattr(server, "_snapshot", mac.observe())
+    assert "executed: key" in server.act(kind="key", keys=["a"])
+    assert "REPLAN" in server.act(kind="key", keys=["a"])
+    mac._gui.press.assert_called_once_with("a")
+
+
+@pytest.mark.parametrize("when", ["before", "during", "stable"])
+def test_selection_drift_in_focused_field_never_replaces_another_range(mac, when):
+    api = mac._as
+    field = api.nodes["field"]
+    field.update(AXValue="ab", AXSelectedTextRange=(2, 0))
+    api.kAXValueCFRangeType = 4
+    api.AXValueGetValue = lambda value, kind, _: (True, value)
+    api.AXUIElementIsAttributeSettable.side_effect = lambda *args: (0, True)
+
+    def write(element, feature, value):
+        assert (element, feature) == ("field", "AXSelectedText")
+        field["AXValue"] += value
+        # AX ranges use UTF-16 offsets, so the emoji advances the caret by two.
+        n = len(field["AXValue"].encode("utf-16-le")) // 2
+        field["AXSelectedTextRange"] = (0, 1) if when == "during" else (n, 0)
+        return 0
+
+    api.AXUIElementSetAttributeValue.side_effect = write
+    ref = mac.snapshot()[1].id
+    if when == "before":
+        field["AXSelectedTextRange"] = (1, 0)
+        with pytest.raises(TargetUnavailable, match="selection"):
+            mac.type_text("🙂x", ref)
+        api.AXUIElementSetAttributeValue.assert_not_called()
+    elif when == "during":
+        with pytest.raises(RuntimeError, match="1/2.*selection") as error:
+            mac.type_text("🙂x", ref)
+        assert not isinstance(error.value, TargetUnavailable)
+        assert field["AXValue"] == "ab🙂"
+        api.AXUIElementSetAttributeValue.assert_called_once()
+    else:
+        assert "verified by field readback" in mac.type_text("🙂x", ref)
+        assert field["AXValue"] == "ab🙂x"
+
+
+@pytest.mark.parametrize("scenario", ["covered", "fallback", "user_moved"])
+def test_previous_hover_does_not_block_verified_retarget(mac, tmp_path, scenario):
+    from src.agent import Agent
+    from src.models import Action
+
+    wire_pointer(mac)
+    agent = Agent(backend=mac, output_dir=tmp_path, use_visual_fallback=False)
+    obs = mac.observe()
+    agent.pointer_guard.arm(mac, mac.position())
+    target = Action(kind="invoke_element", element_id=obs.elements[2].id)
+    if scenario == "user_moved":
+        mac._gui.position.return_value = (47, 31)
+        assert not agent.perform(target, obs).ok
+        mac._gui.moveTo.assert_not_called()
+        mac._as.AXUIElementPerformAction.assert_not_called()
+        mac._gui.click.assert_not_called()
+        return
+    if scenario == "covered":
+        wire_pointer(mac, lambda: mac._as.nodes["button"].update(AXWindow="cover"))
+        assert agent.perform(target, obs).failure == "not_executed"
+        mac._as.AXUIElementPerformAction.assert_not_called()
+        mac._as.nodes["button"]["AXWindow"] = "window"
+        obs = mac.observe()
+        target.element_id = obs.elements[2].id
+        assert agent.perform(target, obs).ok
+        mac._as.AXUIElementPerformAction.assert_called_once()
+        mac._gui.click.assert_not_called()
+    else:
+        mac._as.AXUIElementPerformAction.return_value = mac._as.kAXErrorActionUnsupported
+        assert agent.perform(target, obs).ok
+        mac._gui.click.assert_called_once_with(button="left")
+    assert agent.pointer_guard.point is None
+
+
+def test_disabling_pacing_does_not_allow_press_through_cover(mac):
+    wire_pointer(mac)
+    mac.paced = False
+    ref = mac.snapshot()[2].id
+    mac._as.nodes["button"]["AXWindow"] = "cover"
+    with pytest.raises(TargetUnavailable, match="covered"):
+        mac.invoke(ref)
+    mac._as.AXUIElementPerformAction.assert_not_called()
+    mac._gui.moveTo.assert_not_called()
