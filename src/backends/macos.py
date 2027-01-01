@@ -11,6 +11,7 @@ from pathlib import Path
 from ..execution import ExecutionBackend, PointerRequired, TargetUnavailable
 from ..models import Element
 from ..perception import PerceptionBackend
+from .mac_pacing import trajectory, typing_steps
 from .win_text import matches_edit, normalize_lines
 
 _TEXT = {"AXTextField", "AXTextArea"}
@@ -54,6 +55,8 @@ _CONTAINERS = {
 _KEY_ALIASES = {
     "cmd": "command", "meta": "command", "⌘": "command",
     "control": "ctrl", "⌃": "ctrl", "option": "alt", "⌥": "alt", "⇧": "shift",
+    "shiftleft": "shift", "shiftright": "shift", "ctrlleft": "ctrl", "ctrlright": "ctrl",
+    "optionleft": "alt", "optionright": "alt", "altleft": "alt", "altright": "alt",
 }
 _AX_DENIED = (
     "Accessibility permission not granted. Enable it for the host process in "
@@ -83,6 +86,7 @@ class MacOSBackend(PerceptionBackend, ExecutionBackend):
         self._window = None
         self._elements: dict[str, tuple[object, str, str]] = {}
         self.stop_check = None
+        self.paced = True
 
     @cached_property
     def _gui(self):
@@ -103,6 +107,13 @@ class MacOSBackend(PerceptionBackend, ExecutionBackend):
     def _check_stop(self):
         if self.stop_check and (reason := self.stop_check()):
             raise InterruptedError(reason)
+
+    def _pause(self, delay):
+        deadline = time.monotonic() + delay
+        self._check_stop()
+        while (remaining := deadline - time.monotonic()) > 0:
+            time.sleep(min(0.02, remaining))
+            self._check_stop()
 
     # ---- AX helpers -------------------------------------------------
 
@@ -301,6 +312,23 @@ class MacOSBackend(PerceptionBackend, ExecutionBackend):
 
     def invoke(self, element_id: str) -> None:
         control = self._element(element_id)
+        if self.paced:
+            # AXPress does not move the pointer. Hover first when there are
+            # usable bounds, then verify ownership again before the single press.
+            x, y, w, h = self._bounds(control)
+            if min(w, h) > 0:
+                center = x + w // 2, y + h // 2
+                if self.control_point(element_id, center) != center:
+                    raise TargetUnavailable("Control moved before hover. Observe again.")
+                focus = self.focus_token()
+                self.move_to(*center)
+                self._pause(0.085)
+                if (
+                    self.control_point(element_id, center) != center
+                    or self.focus_token() != focus
+                    or self.position() != center
+                ):
+                    raise TargetUnavailable("Pointer, focus or control changed. No press.")
         self._check_stop()
         err = self._as.AXUIElementPerformAction(control, "AXPress")
         if err == self._as.kAXErrorActionUnsupported:
@@ -313,9 +341,10 @@ class MacOSBackend(PerceptionBackend, ExecutionBackend):
         control = self._element(element_id)
         if self._elements[element_id][1] not in _TEXT:
             raise TargetUnavailable("Expected an editable text field.")
-        return self._write(control, self._as.kAXValueAttribute, text)
+        self._write(control, self._as.kAXValueAttribute, text)
+        return self._readback(control, text, None, True)
 
-    def _write(self, control, attribute, text, before=None):
+    def _write(self, control, attribute, text):
         if not self._writable(control, attribute):
             raise TargetUnavailable("Text attribute is read-only. Observe again.")
         self._check_stop()
@@ -324,10 +353,10 @@ class MacOSBackend(PerceptionBackend, ExecutionBackend):
             raise TargetUnavailable("Keyboard focus changed. Observe again.")
         if self._secure(control):
             raise TargetUnavailable("Secure text field. Input blocked.")
+        self._check_stop()
         err = self._as.AXUIElementSetAttributeValue(control, attribute, text)
         if err:
             raise RuntimeError(f"AXUIElementSetAttributeValue failed with error {err}")
-        return self._readback(control, text, before, attribute == self._as.kAXValueAttribute)
 
     def _owns_point(self, app, point):
         # A per-app AX hit test alone cannot rule out an occluding window
@@ -344,6 +373,57 @@ class MacOSBackend(PerceptionBackend, ExecutionBackend):
             return False
         info = self._as.CGWindowListCopyWindowInfo(self._as.kCGWindowListOptionIncludingWindow, number)
         return bool(info) and info[0].get(self._as.kCGWindowOwnerPID) == pid
+
+    def capture_landing(self, region):
+        """Check only the hit window's local patch, without our click-through halo."""
+        from io import BytesIO
+
+        import Quartz as q
+        from AppKit import NSBitmapImageFileTypePNG, NSBitmapImageRep
+        from PIL import Image
+
+        self.check_foreground()
+        if not self._as.CGPreflightScreenCaptureAccess():
+            raise PermissionError("Screen Recording is required to compare a hover.")
+        x, y, w, h = region
+        point = x + w // 2, y + h // 2
+        self._hit(point)
+        bounds = self._bounds(self._window)
+        # An MCP process may not have an NSApplication. In that case
+        # NSWindow.windowNumberAtPoint can return zero even for a valid hit.
+        # Match the already hit-tested AX window to one on-screen surface.
+        err, pid = self._as.AXUIElementGetPid(self._window, None)
+        if err or not hasattr(q, "CGWindowListCreateImage"):
+            return self.capture(region)
+        numbers = [
+            info[q.kCGWindowNumber]
+            for info in q.CGWindowListCopyWindowInfo(q.kCGWindowListOptionOnScreenOnly, 0) or ()
+            if info.get(q.kCGWindowOwnerPID) == pid
+            and tuple(info[q.kCGWindowBounds][k] for k in ("X", "Y", "Width", "Height")) == bounds
+        ]
+        if len(numbers) != 1:
+            return self.capture(region)
+        number = numbers[0]
+        left, top, width, height = bounds
+        right, bottom = min(x + w, left + width), min(y + h, top + height)
+        x, y = max(x, left), max(y, top)
+        if x >= right or y >= bottom:
+            raise RuntimeError("Hover is outside the window.")
+        shot = q.CGWindowListCreateImage(
+            ((x, y), (right - x, bottom - y)), q.kCGWindowListOptionIncludingWindow,
+            number, q.kCGWindowImageBoundsIgnoreFraming | q.kCGWindowImageNominalResolution,
+        )
+        if shot is None:
+            return self.capture(region)
+        rep = NSBitmapImageRep.alloc().initWithCGImage_(shot)
+        data = rep.representationUsingType_properties_(NSBitmapImageFileTypePNG, {})
+        with Image.open(BytesIO(bytes(data))) as image:
+            patch = image.convert("RGB").resize((right - x, bottom - y))
+        self.check_foreground()
+        self._hit(point)
+        if bounds != self._bounds(self._window):
+            raise RuntimeError("Window moved or was covered while verifying hover.")
+        return patch, (x, y)
 
     def _hit(self, point):
         err, hit = self._as.AXUIElementCopyElementAtPosition(self._root, *point, None)
@@ -398,9 +478,32 @@ class MacOSBackend(PerceptionBackend, ExecutionBackend):
 
     def move_to(self, x: int, y: int):
         gui = self._gui
-        self.check_points([(x, y)])
+        end = x, y
+        self.check_points([end])
         self._check_stop()
-        gui.moveTo(x, y)
+        if not self.paced:
+            gui.moveTo(x, y)
+            return
+        previous = self.position()
+        focus = self.focus_token()
+        bounds = self._bounds(self._window)
+        start = time.monotonic()
+        for elapsed, point in trajectory(previous, end, bounds):
+            self._pause(start + elapsed - time.monotonic())
+            self.check_foreground()
+            if (
+                self.focus_token() != focus or self._bounds(self._window) != bounds
+                or self.position() != previous
+            ):
+                raise TargetUnavailable("Pointer, window or focus changed during movement. No click.")
+            self._check_stop()
+            # Keep PyAutoGUI's corner fail-safe, skip only its per-call 50 ms pause.
+            gui.moveTo(*point, _pause=False)
+            previous = point
+        self.check_points([end])
+        if self.focus_token() != focus or self._bounds(self._window) != bounds or self.position() != end:
+            raise TargetUnavailable("Pointer or focus changed at landing. No click.")
+        self._check_stop()
 
     def position(self):
         return tuple(self._gui.position())
@@ -433,7 +536,7 @@ class MacOSBackend(PerceptionBackend, ExecutionBackend):
 
     def _readback(self, control, text, before, replace):
         for delay in (0.03, 0.08, 0.16):
-            time.sleep(delay)
+            self._pause(delay)
             self.check_foreground()
             if matches_edit(before, self._field_text(control), text, replace):
                 return "verified by field readback"
@@ -445,37 +548,66 @@ class MacOSBackend(PerceptionBackend, ExecutionBackend):
             control is None
             or control != self.focus_token()
             or self._attr(control, self._as.kAXRoleAttribute) not in _TEXT | {"AXComboBox"}
+            or not self._enabled(control)
             or self._secure(control)
         ):
             raise TargetUnavailable("Expected a focused, non-secure field. Observe again.")
         text = normalize_lines(text)
+        if not text:
+            raise TargetUnavailable("Empty input. Selection left unchanged.")
         before = self._field_text(control)
-        # Prefer native insertion at the selection, without touching the pasteboard.
         selected = self._as.kAXSelectedTextAttribute
-        if self._writable(control, selected):
-            return self._write(control, selected, text, before)
+        native = self._writable(control, selected)
+        steps = typing_steps(text, paced=self.paced, native=native)
+        completed = 0
+        try:
+            for delay, chunk in steps:
+                self._pause(delay)
+                self.check_foreground()
+                if control != self.focus_token():
+                    raise TargetUnavailable("Keyboard focus changed. Observe again.")
+                if not self._enabled(control) or self._secure(control):
+                    raise TargetUnavailable("Field unavailable or protected. Input blocked.")
+                if native:
+                    self._write(control, selected, chunk)
+                else:
+                    self._post_text(control, chunk)
+                completed += 1
+            feedback = self._readback(control, text, before, False)
+            method = "AX" if native else "Quartz"
+            return f"{feedback} ({method}, {completed} input steps)"
+        except (RuntimeError, OSError, self._objc_error) as exc:
+            if not completed:
+                raise
+            # TargetUnavailable means "nothing executed" to Agent.perform.
+            # Never suggest replaying a prefix that has already been sent.
+            failure = InterruptedError if isinstance(exc, InterruptedError) else RuntimeError
+            raise failure(
+                f"Sent {completed}/{len(steps)} input steps. Inspect before continuing. "
+                f"Do not replay. {exc}"
+            ) from exc
 
-        # PyAutoGUI silently drops characters outside its US keyboard table.
-        # Quartz takes UTF-16 code units, not the number of Python characters.
+    def _post_text(self, control, chunk):
+        # Quartz takes UTF-16 code units. Finish a down/up pair before stopping.
         api = self._as
-        for start in range(0, len(text), 10):
-            chunk = text[start : start + 10]
-            units = len(chunk.encode("utf-16-le")) // 2
-            down = api.CGEventCreateKeyboardEvent(None, 0, True)
-            up = api.CGEventCreateKeyboardEvent(None, 0, False)
-            if down is None or up is None:
-                raise RuntimeError("Could not construct Unicode input. Inspect the field.")
-            for event in (down, up):
-                api.CGEventKeyboardSetUnicodeString(event, units, chunk)
-            self._gui.failSafeCheck()
-            self.check_foreground()
-            self._check_stop()
-            if control != self.focus_token() or self._secure(control):
-                raise RuntimeError("Keyboard focus changed. Partial input possible. Do not replay.")
-            api.CGEventPost(api.kCGHIDEventTap, down)
-            api.CGEventPost(api.kCGHIDEventTap, up)
-            time.sleep(0.01)
-        return self._readback(control, text, before, False)
+        units = len(chunk.encode("utf-16-le")) // 2
+        down = api.CGEventCreateKeyboardEvent(None, 0, True)
+        up = api.CGEventCreateKeyboardEvent(None, 0, False)
+        if down is None or up is None:
+            raise RuntimeError("Could not construct Unicode input. Inspect the field.")
+        for event in (down, up):
+            # A previous shortcut must not turn literal text into a command.
+            api.CGEventSetFlags(event, 0)
+            api.CGEventKeyboardSetUnicodeString(event, units, chunk)
+        self._gui.failSafeCheck()
+        self.check_foreground()
+        if control != self.focus_token() or self._secure(control):
+            raise TargetUnavailable("Keyboard focus changed or field became protected.")
+        self._check_stop()
+        api.CGEventPost(api.kCGHIDEventTap, down)
+        api.CGEventPost(api.kCGHIDEventTap, up)
+        if not self.paced:
+            self._pause(0.01)
 
     def press(self, keys: list[str]) -> None:
         if isinstance(keys, str):
@@ -486,10 +618,41 @@ class MacOSBackend(PerceptionBackend, ExecutionBackend):
             raise TargetUnavailable("Unknown keyboard key. No keys pressed.")
         self.check_foreground()
         self._check_stop()
-        if len(keys) == 1:
+        if len(keys) == 1 and keys[0] != "tab":
             gui.press(keys[0])
-        else:
-            gui.hotkey(*keys)
+            return
+
+        # Posting separate modifier-down events via PyAutoGUI sometimes sent
+        # a literal "a" from the embedded app. Bind flags directly to the key
+        # pair, without leaving a physical modifier held across dispatches.
+        api = self._as
+        masks = {
+            "command": api.kCGEventFlagMaskCommand,
+            "ctrl": api.kCGEventFlagMaskControl,
+            "alt": api.kCGEventFlagMaskAlternate,
+            "shift": api.kCGEventFlagMaskShift,
+        }
+        main = [k for k in keys if k not in masks]
+        if len(main) != 1:
+            raise TargetUnavailable("A shortcut requires one non-modifier key.")
+        key = main[0]
+        code = gui.platformModule.keyboardMapping.get(key.lower())
+        if not isinstance(code, int):
+            raise TargetUnavailable("Unsupported shortcut key. No keys pressed.")
+        flags = masks["shift"] if gui.isShiftCharacter(key) else 0
+        for modifier in keys:
+            flags |= masks.get(modifier, 0)
+        pair = [api.CGEventCreateKeyboardEvent(None, code, down) for down in (True, False)]
+        if any(event is None for event in pair):
+            raise TargetUnavailable("Could not construct shortcut. No keys pressed.")
+        api.CGEventSetFlags(pair[0], flags)
+        api.CGEventSetFlags(pair[1], 0)
+        gui.failSafeCheck()
+        self.check_foreground()
+        self._check_stop()
+        for event in pair:
+            api.CGEventPost(api.kCGHIDEventTap, event)
+        self._pause(0.05)
 
     def scroll(self, x: int, y: int, amount: int) -> None:
         self.move_to(x, y)
