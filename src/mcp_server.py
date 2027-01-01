@@ -34,6 +34,7 @@ _armed_until = 0.0
 
 
 _interaction = None
+_mac_frames = None
 
 
 def _on_stop():
@@ -50,6 +51,8 @@ def _get_agent() -> Agent:
     global _agent
     if _agent is None:
         cfg = _config.agent
+        if sys.platform == "darwin" and (_config.safety.apps or _config.safety.drop_targets):
+            raise RuntimeError("Windows per-app policies cannot be enforced on macOS. Access blocked.")
         backend = create_backend()
         if hasattr(backend, "set_permissions"):
             backend.set_permissions(_config.safety)
@@ -88,11 +91,15 @@ def _takeover():
 def _ensure_listener():
     global _hotkey
     combo = parse_combo(_config.indicator.hotkey)
+    if sys.platform == "darwin" and _hotkey is not None and not _hotkey.running:
+        _hotkey.stop()
+        _hotkey = None
     if _hotkey is None and combo:
-        _hotkey = HotkeyStop(combo=combo, on_stop=_on_stop)
-        _hotkey.start()
+        listener = HotkeyStop(combo=combo, on_stop=_on_stop)
+        listener.start()
         if sys.platform == "win32":
-            _hotkey.watch_takeover(_takeover, on_pointer_input=_pointer_activity)
+            listener.watch_takeover(_takeover, on_pointer_input=_pointer_activity)
+        _hotkey = listener
 
 
 def _arm(agent):
@@ -131,12 +138,12 @@ def observe(
     positions: bool = False,
     window: str = "",
 ) -> str:
-    """观察桌面、控件、屏幕文字和图标。auto uses controls or local vision.
+    """Computer Use 操作电脑、查看桌面、控件、屏幕文字和图标。auto uses controls or local vision.
     tree shows native controls. ocr reads visible text. both gives controls and
     OCR with positions in one view, useful for matching rows or interpreting an
     unfamiliar UI. When current refs already suffice, act on them. Query filters both sources; | separates up to 16 alternatives.
     limit 1..200 per source (both defaults to at most 12 each). region=[x,y,w,h]
-    in desktop pixels. positions adds bounds. icon uses a saved template.
+    in desktop coordinates (points on macOS). positions adds bounds. icon uses a saved template.
     pixels compares regions. cursor checks the current pointer. window guards the
     foreground title or ref. Resume only at user request.
     """
@@ -221,10 +228,10 @@ def act(
     expect_label: str = "",
     expect_region: list[int] | None = None,
 ) -> str:
-    """操作前台应用、菜单、控件、输入或快捷键。click or move by exact target name
+    """Computer Use 操作电脑、点击、输入、滚动、等待或按快捷键。click or move by exact target name
     or current ref. Optional click gesture: right, middle, double or triple. buttons
     batches 2..12 names on one fixed panel. set_value edits a field; type inserts
-    text at the verified focus. key takes one chord in keys (gesture sequence for separate presses), scroll takes target and amount,
+    text at the verified focus. key takes one chord in keys (e.g. ["command","f"] on macOS), scroll takes target and amount,
     wait takes seconds. window guards a title fragment or ref. check looks for
     a label. Changed controls are fresh observations with usable refs. verify reports
     pixel changes. expect_label checks an exact label
@@ -286,7 +293,15 @@ def act(
 
     if buttons is None:
         actions = [action]
-    _arm(agent)
+    # A connection test must not install a global hook or spawn a GUI on macOS.
+    quiet_wait = (
+        sys.platform == "darwin"
+        and actions[0].kind == "wait"
+        and actions[0].seconds <= 2
+        and agent.overlay is None
+    )
+    if not quiet_wait:
+        _arm(agent)
     try:
         if window.strip() and not agent.backend.window_matches(window.strip()):
             return "NOT EXECUTED: Foreground changed during lookup."
@@ -308,6 +323,8 @@ def act(
                 return "NOT EXECUTED: expected label not uniquely present. Check context."
         before = agent.backend.capture() if verify else None
         expired_frame = ""
+        if _mac_frames and actions[0].kind != "wait":
+            _mac_frames.clear()
         if _interaction and actions[0].kind != "wait":
             # A failed lookup produced no input. Keep a valid frame for a visual alternative.
             expired_frame = getattr(_interaction.frames, "last_id", "")
@@ -381,9 +398,10 @@ def act(
                 result += f"\nCheck unavailable: {exc}. Do not repeat the action blindly."
         return result + _rename_hint(agent, window)
     finally:
-        _armed_until = time.monotonic() + 1.35
-        if agent.overlay:
-            agent.overlay.dismiss(0 if _stop_event.is_set() else 1.35)
+        if not quiet_wait:
+            _armed_until = time.monotonic() + 1.35
+            if agent.overlay:
+                agent.overlay.dismiss(0 if _stop_event.is_set() else 1.35)
 
 
 def _arm_cross(agent):
@@ -423,6 +441,10 @@ if sys.platform == "win32":
     _interaction.register(mcp, _get_agent, _arm, _finish_input, _reset_snapshot, _config)
 
     register(mcp, _get_agent, _arm_cross, _disarm, _interaction)
+elif sys.platform == "darwin":
+    from .macos_tools import register
+
+    _mac_frames = register(mcp, lambda: _get_agent(), _reset_snapshot, _config)
 
 
 def _step_result(record):
@@ -450,6 +472,8 @@ def run_task(task: str) -> str:
             temperature=cfg.temperature,
         )
     _arm_cross(agent)
+    if _mac_frames:
+        _mac_frames.clear()
     if _interaction:
         _interaction.frames.clear()
     try:

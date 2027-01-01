@@ -22,6 +22,26 @@ def parse_combo(spec: str) -> tuple[str, ...]:
     return tuple(part.strip().lower() for part in spec.split("+") if part.strip())
 
 
+def _mac_listener(base):
+    class MacListener(base):
+        def _run(self):
+            # pynput 1.8.2 opens a Carbon keyboard layout on the listener
+            # thread even though its key decoder only reads Quartz events.
+            # Avoid the main-thread-only layout lookup in the MCP process.
+            self._loop = None
+            try:
+                from pynput._util.darwin import ListenerMixin
+                from Quartz import CGPreflightListenEventAccess
+
+                if CGPreflightListenEventAccess():
+                    ListenerMixin._run(self)
+            finally:
+                # Also wake wait() on a denied preflight or startup failure.
+                self._mark_ready()
+
+    return MacListener
+
+
 class HotkeyStop:
     def __init__(self, *, combo: tuple[str, ...] = ("esc",), on_stop: Callable[[], None]) -> None:
         self._combo = {c.lower() for c in combo}
@@ -32,10 +52,19 @@ class HotkeyStop:
         self._takeover = None
         self._pointer_input = None
 
+    @property
+    def running(self) -> bool:
+        # On macOS pynput marks a missing event tap as ready, exits, and
+        # leaves its running flag true. Only a live loop can receive Esc.
+        listener = self._listener
+        return bool(listener and listener.running and getattr(listener, "_loop", True) is not None)
+
     def start(self) -> None:
         from pynput import keyboard
 
-        def on_press(key):
+        def on_press(key, injected=False):
+            if injected and sys.platform == "darwin":
+                return
             if self._takeover:
                 self._takeover()
             name = self._key_name(key)
@@ -44,7 +73,9 @@ class HotkeyStop:
                 if self._combo <= self._pressed:
                     self._on_stop()
 
-        def on_release(key):
+        def on_release(key, injected=False):
+            if injected and sys.platform == "darwin":
+                return
             name = self._key_name(key)
             if name:
                 self._pressed.discard(name)
@@ -58,11 +89,20 @@ class HotkeyStop:
             return True
 
         options = {}
+        listener = keyboard.Listener
         if sys.platform == "win32":
             options["win32_event_filter"] = physical_key
-        self._listener = keyboard.Listener(on_press=on_press, on_release=on_release, **options)
+        elif sys.platform == "darwin":
+            listener = _mac_listener(listener)
+        self._listener = listener(on_press=on_press, on_release=on_release, **options)
         self._listener.start()
         self._listener.wait()
+        if sys.platform == "darwin" and not self.running:
+            self.stop()
+            raise RuntimeError(
+                "Stop hotkey unavailable. Check Input Monitoring and Accessibility for "
+                "the host in System Settings > Privacy & Security, then restart it."
+            )
 
     def watch_takeover(
         self, on_input: Callable[[], None], on_pointer_input: Callable[[], None] | None = None

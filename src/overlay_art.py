@@ -32,12 +32,38 @@ def _ease(t: float) -> float:
     return 1 - (1 - max(0.0, min(t, 1.0))) ** 3
 
 
+@lru_cache(maxsize=2)
+def _mac_face(bold: bool) -> tuple[str, int] | None:
+    """Ask Core Text for the active PingFang collection and SC face."""
+    import CoreText as ct
+
+    name = "PingFangSC-Semibold" if bold else "PingFangSC-Regular"
+    font = ct.CTFontCreateWithName(name, 14, None)
+    url = ct.CTFontCopyAttribute(font, ct.kCTFontURLAttribute)
+    if url:
+        for index, face in enumerate(ct.CTFontManagerCreateFontDescriptorsFromURL(url) or ()):
+            if ct.CTFontDescriptorCopyAttribute(face, ct.kCTFontNameAttribute) == name:
+                return str(url.path()), index
+    return None
+
+
 @lru_cache(maxsize=16)
 def _font(size: int, bold: bool = False):
     if sys.platform == "win32":
         names = ("msyhbd.ttc" if bold else "msyh.ttc", "segoeui.ttf")
     elif sys.platform == "darwin":
-        names = ("/System/Library/Fonts/PingFang.ttc", "/System/Library/Fonts/Helvetica.ttc")
+        # macOS may store PingFang in a versioned system asset directory.
+        try:
+            if face := _mac_face(bold):
+                return ImageFont.truetype(face[0], size, index=face[1])
+        except (ImportError, AttributeError, OSError, ValueError):
+            pass
+        weight = "Medium" if bold else "Light"
+        names = (
+            f"/System/Library/Fonts/STHeiti {weight}.ttc",
+            "/System/Library/Fonts/Hiragino Sans GB.ttc",
+            "/System/Library/Fonts/PingFang.ttc",
+        )
     else:
         names = ("DejaVuSans.ttf",)
     for name in names:

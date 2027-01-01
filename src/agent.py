@@ -58,6 +58,8 @@ class Agent:
         self.confirmer = confirmer or _deny_all
         self.overlay = overlay
         self.stop_event = stop_event or threading.Event()
+        if hasattr(self.backend, "stop_check"):
+            self.backend.stop_check = self._stop_reason
         self.view = view or EdgeView(self.backend, ocr=ocr, enabled=use_visual_fallback)
         self.pointer_guard = PointerGuard(use_visual=self.view.enabled)
 

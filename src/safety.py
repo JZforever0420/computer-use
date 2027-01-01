@@ -28,6 +28,20 @@ class RiskAssessment:
 
 # Key combinations that are destructive or system-level (stored normalized).
 _DANGEROUS_KEYS: set[tuple[str, ...]] = {
+    ("command", "q"),  # quit the application
+    ("command", "w"),  # close the current window or tab
+    ("alt", "command", "esc"),  # force quit
+    ("command", "ctrl", "q"),  # lock
+    ("command", "q", "shift"),  # log out
+    ("alt", "command", "q", "shift"),
+    ("backspace", "command"),  # move to Trash
+    ("command", "delete"),
+    ("alt", "backspace", "command"),
+    ("alt", "command", "delete"),
+    ("backspace", "command", "shift"),  # empty Trash
+    ("command", "delete", "shift"),
+    ("alt", "backspace", "command", "shift"),
+    ("alt", "command", "delete", "shift"),
     ("alt", "f4"),  # close window
     ("ctrl", "delete", "shift"),  # clear history / recycle bin ops
     ("alt", "ctrl", "delete"),  # security screen
@@ -52,7 +66,16 @@ _DANGEROUS_NAMES = (
 
 
 def _normalize(keys: list[str]) -> tuple[str, ...]:
-    return tuple(sorted(k.lower() for k in keys))
+    aliases = {
+        "cmd": "command", "meta": "command", "⌘": "command",
+        "option": "alt", "⌥": "alt", "control": "ctrl", "⌃": "ctrl",
+        "⇧": "shift", "del": "delete", "escape": "esc",
+        "shiftleft": "shift", "shiftright": "shift",
+        "ctrlleft": "ctrl", "ctrlright": "ctrl",
+        "optionleft": "alt", "optionright": "alt", "altleft": "alt", "altright": "alt",
+    }
+    names = (part.strip().lower() for key in keys for part in key.split("+") if part.strip())
+    return tuple(sorted({aliases.get(name, name) for name in names}))
 
 
 class SafetyPolicy:

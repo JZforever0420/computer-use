@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 import re
+import sys
 from pathlib import Path
 from typing import Literal
 
 from .models import Action, Element, Observation, Target
 
-SKILL_PATH = Path(__file__).parent / "skills" / "computer-use" / "SKILL.md"
+SKILL_PATH = Path(__file__).parent / "skills" / "computer-use" / (
+    "macos.md" if sys.platform == "darwin" else "SKILL.md"
+)
 INSTRUCTIONS = SKILL_PATH.read_text(encoding="utf8").split("\n---\n", 1)[1].strip()
 Kind = Literal["click", "move", "set_value", "type", "scroll", "key", "wait"]
 TARGETED = {"click", "move", "set_value", "scroll"}
