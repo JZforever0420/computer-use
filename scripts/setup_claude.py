@@ -19,6 +19,7 @@ from mcp.client.stdio import stdio_client
 SERVER_NAME = "computer"
 # Exact unmodified Mac skill shipped before switch_app (release 6201192).
 _PREVIOUS_MAC_SKILL = "3bacbc1aee3022012f3294819cb4198e1631e4b8fea4af16075b78b22f378967"
+_SWITCH_MAC_SKILL = "5b5a8986709fa94558453233acb9d70f2c4aa677e1c39d9131f7e642c58db8f2"  # 312d2d3
 ENTRY = {
     "command": sys.executable,
     "args": ["-I", "-X", "utf8", str(Path(__file__).with_name("claude_mcp.py").resolve())],
@@ -61,6 +62,9 @@ async def check_stdio(entry):
         if not {"kind", "target", "check"} <= fields.keys():
             raise RuntimeError("Unexpected action schema")
         if sys.platform == "darwin":
+            launch = tools["switch_app"].inputSchema["properties"].get("launch", {})
+            if launch.get("type") != "boolean" or launch.get("default") is not False:
+                raise RuntimeError("Missing explicit macOS launch option")
             status = await session.call_tool("request_access", {})
             keys = {"accessibility", "screen_recording", "input_monitoring"}
             if status.isError or not keys <= (status.structuredContent or {}).keys():
@@ -110,7 +114,7 @@ def install_skill(path: Path, source: Path, *, check_only: bool = False):
             return
         if (
             sys.platform != "darwin" or source.name != "macos.md"
-            or hashlib.sha256(old).hexdigest() != _PREVIOUS_MAC_SKILL
+            or hashlib.sha256(old).hexdigest() not in {_PREVIOUS_MAC_SKILL, _SWITCH_MAC_SKILL}
         ):
             raise ValueError(f"A different computer-use Skill exists at {path}. No changes made.")
         if not check_only:
