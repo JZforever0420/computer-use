@@ -16,6 +16,8 @@ from .safety import RiskLevel, SafetyPolicy
 from .skill import is_ref
 from .vision_frames import VisionFrames, check_window
 from .win_visual import (
+    DisabledControl,
+    aligned_squares,
     button_hints,
     conflict,
     hollow_handle,
@@ -59,12 +61,39 @@ class Evidence:
 
 class WindowsFrames(VisionFrames):
     def __init__(self, **options):
-        super().__init__(fingerprint=_tiles, image_hint=visual_hints, **options)
+        super().__init__(fingerprint=_tiles, image_hint=self._hints, **options)
         self.evidence = None
         self.pending_edit = False
 
+    def _hints(self, image):
+        hints = visual_hints(image)
+        self._squares = aligned_squares(image)
+        return hints
+
+    def _checkbox_hints(self, b):
+        if not self._squares or not hasattr(b, "checkbox_state"):
+            return ""
+        points = self.map_points(b, self.last_id, self._squares)
+        seen = set()
+        hints = []
+        deadline = monotonic() + 0.25
+        for p, xy in zip(points, self._squares, strict=True):
+            if monotonic() > deadline:
+                break
+            item = b.checkbox_state(p)
+            if item and item[0] not in seen:
+                seen.add(item[0])
+                hints.append(f"{xy}={'on' if item[-1] else 'off'}")
+        return (
+            "Verified checkbox centers (image pixels, prefer batch without next_frame; read returned checks): "
+            + " ".join(hints)
+            if hints
+            else ""
+        )
+
     def clear(self):
         super().clear()
+        self._squares = []
         self.evidence = None
         self.pending_edit = False
 
@@ -100,9 +129,16 @@ class WindowsFrames(VisionFrames):
                 focus = field = None
         else:
             focus = None
-        if show_controls and not self._frame.display and hasattr(backend, "icon_controls"):
+        if show_controls and not self._frame.display:
             state = self._frame
-            if state.bounds[2] > state.size[0] * 1.2 or not full or options.get("grid"):
+            try:
+                if hint := self._checkbox_hints(backend):
+                    info += "\n" + hint
+            except (AttributeError, LookupError, ValueError, TypeError):
+                pass
+            if hasattr(backend, "icon_controls") and (
+                state.bounds[2] > state.size[0] * 1.2 or not full or options.get("grid")
+            ):
                 try:
                     icons = projected_icons(backend.icon_controls(), state)
                 except (AttributeError, LookupError, ValueError, TypeError):
@@ -279,6 +315,9 @@ class ImageActions:
         self.completed = 0
         self.caption = None
         self.icon_at_point = None
+        self.original_hover = None
+        self.hover_restored = False
+        self.readback = False
         self.handles = False
 
     def guard(self, *, cursor=False):
@@ -302,6 +341,7 @@ class ImageActions:
         if batch:
             self.b.check_batch_window()
         plans, used = [], []
+        icons = None
         for step in steps:
             self.guard(cursor=True)
             if not step.target.strip() or is_ref(step.target.strip()):
@@ -322,7 +362,8 @@ class ImageActions:
             if step.kind == "click" and hasattr(self.b, "icon_controls"):
                 caption = self.b.action_caption(points[0]) or ""
                 if not caption or caption.casefold() not in step.target.casefold():
-                    icons = projected_icons(self.b.icon_controls(), source.state)
+                    if icons is None:
+                        icons = projected_icons(self.b.icon_controls(), source.state)
                     if warning := conflict(points[0], step.target, caption, icons, source.state):
                         raise RuntimeError(warning)
                     if not batch and not caption:
@@ -358,6 +399,27 @@ class ImageActions:
                 raise RuntimeError("Target changed or became covered.")
         self.guard(cursor=True)
 
+    def _restore_hover(self, plan):
+        """A prior step can remove the original tint. Require the exact pixels again."""
+        if not self.completed or self.original_hover is None:
+            return None
+        point, original = self.original_hover
+        if plan.points != [point] or self.b.checkbox_state(point) != original:
+            return None
+        self.verify(plan)
+        self.b.move_to(*point)
+        self.cursor = point
+        self.agent._wait(0.12)
+        self.verify(plan)
+        self.b.check_batch_window()
+        if self.b.checkbox_state(point) != original:
+            return None
+        current, before = self.capture([point])
+        if any(self.source.state.tiles[k] != v for k, v in current.items()):
+            return None
+        self.hover_restored = True
+        return before
+
     def one(self, plan, batch):
         kind, points = plan.step.kind, plan.points
         if batch:
@@ -366,7 +428,9 @@ class ImageActions:
         self.verify(plan)
         current, before = self.capture(points)
         if any(self.source.state.tiles[k] != v for k, v in current.items()):
-            raise RuntimeError("Planned point changed since the original image.")
+            before = self._restore_hover(plan) if batch else None
+            if before is None:
+                raise RuntimeError("Planned point changed since the original image.")
         if self.agent.overlay:
             self.agent.overlay.banner("正在使用电脑  ·  " + ("拖动" if kind == "drag" else "定位"))
         start, end = points[0], points[-1]
@@ -387,6 +451,17 @@ class ImageActions:
                 self.b.check_batch_window()
             self.agent._wait(0)
             self.dispatched = True
+
+        previous_hit = None
+
+        def check_click(point, completed):
+            from .targeting import check_repeat_target
+
+            nonlocal previous_hit
+            current = pointer_identity(self.b, point)
+            if completed:
+                check_repeat_target(previous_hit, current, completed)
+            previous_hit = current
 
         def fast_guard():
             self.agent._wait(0)
@@ -424,9 +499,12 @@ class ImageActions:
                     tuple(round((a + b) / 2) for a, b in zip(start, end, strict=True)),
                     end,
                 ]
+            gesture = getattr(plan.step, "gesture", None)
+            motion = kind if gesture in (None, "left") else f"{gesture}_click"
             self.bridge.mouse.run(
-                kind,
+                motion,
                 points=path,
+                check_click=check_click if gesture in ("double", "triple") else None,
                 wait=self.agent._wait,
                 guard=fast_guard,
                 before_press=press if kind != "move" else None,
@@ -482,6 +560,8 @@ class ImageActions:
                     returned_image=isinstance(result, list),
                     status=text.partition(":")[0],
                     stop_source=self.interruption,
+                    hover_restored=self.hover_restored,
+                    checkbox_readback=self.readback,
                     ms=round((monotonic() - started) * 1000),
                 )
             except OSError:
@@ -489,12 +569,38 @@ class ImageActions:
                 pass
         return result
 
+    def _checkboxes(self, plans):
+        # Only a distinct set of named, two-state controls can replace a screenshot.
+        if not hasattr(self.b, "checkbox_state") or any(
+            p.step.kind != "click" or getattr(p.step, "gesture", None) not in (None, "left")
+            for p in plans
+        ):
+            return None
+        readings = []
+        for plan in plans:
+            item = self.b.checkbox_state(plan.points[0])
+            if not item or any(old[0] == item[0] or old[2] == item[2] for old in readings):
+                return None
+            readings.append(item)
+        return readings
+
     def _execute(self, frame, steps, batch, feedback, *, verify):
         total = len(steps)
+        auto = feedback == "auto" or (
+            batch and not feedback and self.config.agent.windows_batch_feedback == "auto"
+        )
         try:
             if self.agent.pointer_guard.point is not None:
                 self.agent.pointer_guard.check(self.b)
             plans = self.plan(frame, steps, batch)
+            initial = self._checkboxes(plans) if auto or batch else None
+            if initial and batch:
+                x, y = self.cursor
+                for plan, state in zip(plans[1:], initial[1:], strict=True):
+                    left, top, right, bottom = state[1]
+                    if left <= x < right and top <= y < bottom:
+                        self.original_hover = (plan.points[0], state)
+                        break
             self.frames.clear()
             if self.agent.pointer_guard.point is not None:
                 self.agent.pointer_guard.check(self.b)
@@ -507,6 +613,8 @@ class ImageActions:
                 if batch
                 else f"executed: {steps[0].kind}"
             )
+            if not batch and getattr(steps[0], "gesture", None):
+                result += f" ({steps[0].gesture})"
             if self.caption is not None:
                 if self.caption:
                     result += f" Native control at press: {self.caption!r}. Check it against the intended control."
@@ -559,14 +667,41 @@ class ImageActions:
             result = f"{status}: {progress} {reason} REPLAN. No later steps ran. Never replay uncertain input."
             if not self.source:
                 return result
+            if (
+                auto
+                and isinstance(exc, DisabledControl)
+                and not self.completed
+                and not self.dispatched
+            ):
+                return result + " No input sent. Image expired."
+        else:
+            if auto and initial:
+                try:
+                    self.agent._wait(0.08)
+                    self.source.guard(self.b, self.window)
+                    final = self._checkboxes(plans)
+                    self.source.guard(self.b, self.window)
+                    self.agent._wait(0)
+                    if final and all(
+                        a[:3] == b[:3] and a[3] != b[3] for a, b in zip(initial, final, strict=True)
+                    ):
+                        self.readback = True
+                        receipt = ", ".join(
+                            f"{label!r}={'checked' if checked else 'unchecked'}"
+                            for _, _, label, checked in final
+                        )
+                        return (
+                            result.replace(" Verify all results.", "")
+                            + f" Native checkbox readback: {receipt}. Image expired."
+                            " Check only missing result text. Do not take another image for these controls."
+                        )
+                except (RuntimeError, OSError, ValueError):
+                    pass  # Normal feedback rechecks stop, window and access.
         finally:
             self.bridge.active = False
         if self.handles:
             result += " Endpoint handles visible. Escape may discard the last edit. Verify it is committed before saving."
         if feedback or batch:
-            auto = feedback == "auto" or (
-                batch and not feedback and self.config.agent.windows_batch_feedback == "auto"
-            )
             crop = None
             if auto and self.completed == total and all(p.step.kind == "drag" for p in plans):
                 crop = drag_crop(self.source.state, [pt for plan in plans for pt in plan.points])

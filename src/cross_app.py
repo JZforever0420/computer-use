@@ -12,6 +12,7 @@ from urllib.parse import urlsplit
 
 from .browser_session import BrowserSession
 from .excel_output import Cell, write_report
+from .slide_output import Page, Report, write_slides
 
 
 async def _browser_ref(caption):
@@ -48,6 +49,7 @@ def register(mcp, get_agent, arm, disarm, interaction=None):
 
     layout = WindowLayout()
     browser = BrowserSession()
+    report = None
     lock = asyncio.Lock()
 
     @asynccontextmanager
@@ -143,7 +145,11 @@ def register(mcp, get_agent, arm, disarm, interaction=None):
         column. No raw formulas. Visited URLs are cited. Verifies and closes private
         workbook and, by default, this session's dedicated browser. No overwrite.
         """
+        nonlocal report
         async with activity("excel", "Excel 写入与复核") as (agent, info):
+            report = None
+            agent.backend.check_launch("excel.exe")
+            snapshot = Report.snapshot(headers, rows, difference)
             width = len(headers) + int(bool(difference))
             info.update(rows=len(rows), columns=width)
             sources = list(dict.fromkeys(browser.visits))
@@ -157,9 +163,11 @@ def register(mcp, get_agent, arm, disarm, interaction=None):
                 lambda: agent._wait(0),
                 difference=difference,
             )
+            report = snapshot
             info.update(file=path.name, pid=pid, verified=True, sources=len(sources))
             browser.visits.clear()
             result = f"Excel verified {len(rows)} rows × {width} columns after reopening {path}. Sources: {len(sources)}."
+            result += f" For slides, table_ref={report.ref}, headers={list(report.headers)!r}."
             if close_browser:
                 try:
                     await browser.close()
@@ -168,28 +176,89 @@ def register(mcp, get_agent, arm, disarm, interaction=None):
             return result
 
     @mcp.tool()
+    async def slides(
+        filename: str,
+        pages: list[Page],
+        table_ref: str = "",
+        review: bool = False,
+    ) -> str:
+        """制作可编辑演示文稿、PPT 图表、流程图。Create and verify a NEW portable .pptx in exports.
+        Use a simple filename. Pages have kind, title and optional note. For column,
+        bar or line charts pass table_ref from excel and exact category and numeric
+        value header names. For flow give 2..6 ordered nodes OR a category header.
+        review=true opens this new file in desktop PowerPoint for visual inspection.
+        Does not require editing privileges in a viewer. No existing files or overwrite.
+        """
+        async with activity("slides", "制作演示文稿") as (agent, info):
+            if table_ref and (not report or table_ref != report.ref):
+                raise ValueError("Use only the current verified table_ref from excel")
+
+            def guard():
+                agent._wait(0)
+
+            path = write_slides(
+                agent.output_dir / "exports",
+                filename,
+                pages,
+                report if table_ref else None,
+                guard,
+            )
+            info.update(file=path.name, verified=True, pages=len(pages))
+            result = f"Verified {len(pages)} editable slides in {path}."
+            if review:
+                from .app_switch import opened_document_ref, review_presentation
+
+                try:
+                    guard()
+                    agent.backend.check_launch("powerpnt.exe")
+                    review_presentation(path)
+                    info["review"] = True
+                    ref = opened_document_ref(path.name, "powerpnt.exe", guard, agent.backend)
+                    if ref:
+                        if hasattr(agent, "pointer_guard"):
+                            agent.pointer_guard.clear()
+                        result += f" Foreground document ref={ref}. For review use vision(window='{ref}')."
+                    else:
+                        result += " Open requested. Check the new window before input."
+                except InterruptedError:
+                    return result + " STOPPED. Wait for the user."
+                except (OSError, RuntimeError, ValueError) as exc:
+                    info["review"] = False
+                    result += (
+                        f" Viewer unavailable ({type(exc).__name__}). File saved. Do not repeat."
+                    )
+            return result
+
+    @mcp.tool()
     async def switch_app(
         title: str,
         query: str = "",
         region: list[int] | None = None,
-        launch: Literal["calculator", "notepad", "charmap", "paint"] | None = None,
+        launch: Literal["calculator", "notepad", "charmap", "paint", "excel", "powerpoint"]
+        | None = None,
     ) -> str:
         """切换应用、打开窗口、复用托盘程序。Switch to a running window by exact title and verify visibility.
         Messaging apps must already be running. Never start another copy.
         title can be a w-ref from windows. To launch an absent utility, use its
-        short name as both title and launch, e.g. paint. Optional query
+        short name as both title and launch, e.g. powerpoint. Optional query
         returns only exact OCR matches (optional absolute region [x,y,w,h]). After a focus change verify the intended window before further input.
         After the whole task, use title="" to end the indicator and release the binding.
         """
         from .app_switch import activate
 
+        nonlocal report
         async with activity("switch_app", "切换应用") as (agent, info):
             if not title.strip():
+                report = None
                 info["end"] = True
                 if hasattr(agent, "pointer_guard"):
                     agent.pointer_guard.clear()
                 agent.backend.release_binding()
                 return "Released the selected window."
+            if launch in {"powerpoint", "excel"}:
+                from .app_switch import _UTILITIES
+
+                agent.backend.check_launch(_UTILITIES[launch][0])
             result = activate(title, launch)
             info["launch"] = launch
             info["ok"] = result.startswith("Active window")

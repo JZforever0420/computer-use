@@ -25,6 +25,8 @@ _UTILITIES = {
     "notepad": ("notepad.exe",),
     "charmap": ("charmap.exe",),
     "paint": ("mspaint.exe",),
+    "excel": ("excel.exe",),
+    "powerpoint": ("powerpnt.exe",),
 }
 _ERRORS = (win32gui.error, OSError, COMError)
 
@@ -280,23 +282,35 @@ def resolve_title(title: str) -> str:
     return _lookup(title).title
 
 
+def _registered_path(exe: str) -> Path | None:
+    """Read only machine-wide registrations for a fixed local executable."""
+    subkey = rf"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\{exe}"
+    for view in (winreg.KEY_WOW64_64KEY, winreg.KEY_WOW64_32KEY):
+        try:
+            with winreg.OpenKey(
+                winreg.HKEY_LOCAL_MACHINE, subkey, 0, winreg.KEY_READ | view
+            ) as key:
+                value, kind = winreg.QueryValueEx(key, None)
+                if kind not in (winreg.REG_SZ, winreg.REG_EXPAND_SZ):
+                    continue
+                candidate = Path(os.path.expandvars(value.strip().strip('"')))
+                if (
+                    candidate.is_absolute()
+                    and re.fullmatch(r"[a-zA-Z]:", candidate.drive)
+                    and candidate.name.casefold() == exe
+                    and candidate.is_file()
+                ):
+                    return candidate
+        except OSError:
+            continue
+    return None
+
+
 def _paint_path():
     # Prefer the packaged alias on newer Windows versions with no System32 stub.
-    try:
-        with winreg.OpenKey(
-            winreg.HKEY_LOCAL_MACHINE,
-            r"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\mspaint.exe",
-        ) as key:
-            candidate = Path(winreg.QueryValueEx(key, None)[0].strip('"'))
-            if (
-                candidate.is_absolute()
-                and not str(candidate).startswith("\\\\")
-                and candidate.name.lower() == "mspaint.exe"
-                and candidate.is_file()
-            ):
-                return candidate
-    except OSError:
-        pass
+    registered = _registered_path("mspaint.exe")
+    if registered:
+        return registered
     if os.environ.get("LOCALAPPDATA"):
         alias = Path(os.environ["LOCALAPPDATA"]) / "Microsoft" / "WindowsApps" / "mspaint.exe"
         if alias.exists():
@@ -308,14 +322,70 @@ def _launch(app):
     """Launch only fixed local utilities. Never run a path supplied by the caller."""
     if app not in _UTILITIES:
         raise ValueError("Unknown or existing-session-only application")
-    exe = (
-        _paint_path()
-        if app == "paint"
-        else Path(win32api.GetSystemDirectory()) / _UTILITIES[app][0]
-    )
+    name = _UTILITIES[app][0]
+    if app == "paint":
+        exe = _paint_path()
+    elif app in {"excel", "powerpoint"}:
+        exe = _registered_path(name)
+        if exe is None:
+            raise ValueError(f"No local machine registration for {name}")
+    else:
+        exe = Path(win32api.GetSystemDirectory()) / name
     rc = win32api.ShellExecute(0, "open", str(exe), None, str(exe.parent), win32con.SW_SHOWNORMAL)
     if rc <= 32:
         raise RuntimeError("The application could not be launched")
+
+
+def review_presentation(path: Path):
+    """Only for a just-published local deck. Never shell-open an arbitrary association."""
+    import subprocess
+
+    if path.suffix.casefold() != ".pptx" or not re.fullmatch(r"[a-zA-Z]:", path.drive):
+        raise ValueError("Expected a local presentation")
+    exe = _registered_path(_UTILITIES["powerpoint"][0])
+    if not exe:
+        raise ValueError("No local PowerPoint registered")
+    args = subprocess.list2cmdline([str(path)])
+    rc = win32api.ShellExecute(0, "open", str(exe), args, str(exe.parent), win32con.SW_SHOWNORMAL)
+    if rc <= 32:
+        raise RuntimeError("Could not open the new presentation")
+
+
+def opened_document_ref(filename: str, exe: str, guard, backend) -> str:
+    """Return a short ref to a newly opened foreground document, without refocusing."""
+    previous = None
+    for _ in range(20):
+        guard()
+        hwnd = win32gui.GetForegroundWindow()
+        if hwnd and win32gui.IsWindowVisible(hwnd) and win32gui.IsWindowEnabled(hwnd):
+            item = _describe(hwnd)
+            title = item.title.replace("\u202a", "").replace("\u202c", "").casefold()
+            if (
+                item == previous
+                and (title == filename.casefold() or title.startswith(filename.casefold() + " - "))
+                and _process_name(item.pid) == exe
+                and visible_target(hwnd)
+            ):
+                backend.check_access("read", hwnd)
+                guard()
+                if _describe(hwnd) != item or not visible_target(hwnd):
+                    return ""
+                backend.bind_current(item.title)
+                try:
+                    if backend.binding != (hwnd, item.pid):
+                        return ""
+                    ref = refreshed_ref(item)
+                    if _refs[ref] == item and visible_target(hwnd):
+                        return ref
+                    return ""
+                finally:
+                    if backend.binding != (hwnd, item.pid) or not visible_target(hwnd):
+                        backend.release_binding()
+            previous = item
+        else:
+            previous = None
+        time.sleep(0.12)
+    return ""
 
 
 def _process_name(pid):
@@ -387,10 +457,14 @@ def _utility_window(title, launch):
     _launch(launch)
     seen = {w.hwnd for w in current}
     previous = None
-    for _ in range(32):
+    for _ in range(60 if launch in {"excel", "powerpoint"} else 32):
         time.sleep(0.2)
         created = [
-            w for w in _windows() if w.hwnd not in seen and _utility_owner(w, _UTILITIES[launch])
+            w
+            for w in _windows()
+            if w.hwnd not in seen
+            and "splash" not in w.cls.casefold()
+            and _utility_owner(w, _UTILITIES[launch])
         ]
         # Localized titles and foreground activation often lag process start.
         # Require a stable unique window from the requested utility executable.
@@ -508,10 +582,31 @@ def ensure_in_work_area(hwnd):
         )
 
 
+def _check_enabled(w):
+    """A disabled owner cannot be fixed by repeatedly activating or moving it."""
+    if win32gui.IsWindowEnabled(w.hwnd):
+        return
+    reason = "Window disabled. Inspect the blocking dialog before retrying the owner."
+    dialogs = [
+        item
+        for item in _windows()
+        if item.pid == w.pid
+        and item.hwnd != w.hwnd
+        and win32gui.GetWindow(item.hwnd, win32con.GW_OWNER) == w.hwnd
+        and win32gui.IsWindowEnabled(item.hwnd)
+    ]
+    if dialogs and _describe(w.hwnd) == w and not win32gui.IsWindowEnabled(w.hwnd):
+        reason += " Same-process owned windows (not activated):\n" + _window_choices(
+            dialogs, retain=True
+        )
+    raise RuntimeError(reason)
+
+
 def _focus(w):
     hwnd = w.hwnd
     if _describe(hwnd) != w:
         raise ValueError("Window changed. List windows again.")
+    _check_enabled(w)
     if visible_target(hwnd):
         return
     input_stamp = win32api.GetLastInputInfo()
@@ -524,6 +619,7 @@ def _focus(w):
         except win32gui.error:
             pass
         time.sleep(0.2)
+    _check_enabled(w)
     if visible_target(hwnd) or win32api.GetLastInputInfo() != input_stamp:
         return
     import uiautomation as auto

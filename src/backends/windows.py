@@ -177,6 +177,7 @@ class WindowsBackend(PerceptionBackend, ExecutionBackend):
         self.stop_check = lambda: None
         self._pending_edit = None
         self._permissions = None
+        self._blocked_close = None
         self._observed: dict[str, Element] = {}
         self._controls: dict[str, object] = {}  # element id -> uiautomation Control
         pyautogui.FAILSAFE = True
@@ -325,6 +326,37 @@ class WindowsBackend(PerceptionBackend, ExecutionBackend):
         from ..window_access import Grants
 
         self._permissions = Grants(policy)
+
+    def remember_blocked_close(self, keys):
+        """Keep a declined window-close scoped to that specific document."""
+        from ..app_switch import _describe
+        from ..safety import _normalize
+
+        if keys and _normalize(keys) == ("alt", "f4"):
+            hwnd = win32gui.GetForegroundWindow()
+            if hwnd and (not self.binding or self.binding[0] == hwnd):
+                self._blocked_close = _describe(hwnd)
+
+    def check_invoke(self, hwnd, name, automation_id=""):
+        from ..app_switch import _describe
+        from ..matching import fold
+
+        blocked = getattr(self, "_blocked_close", None)
+        if not blocked or hwnd != blocked.hwnd:
+            return
+        labels = {fold(name or ""), fold(automation_id or "")}
+        if (
+            labels & {"close", "关闭", "closewindow", "关闭窗口", "closebutton"}
+            and _describe(hwnd) == blocked
+        ):
+            raise PermissionError(
+                "Window close already blocked. Leave it open and report the current state."
+            )
+
+    def check_launch(self, exe):
+        """An app which requires a PID-scoped grant cannot be silently started."""
+        if self._permissions:
+            self._permissions.check(exe, 0, "control", lambda *_: False)
 
     def check_access(self, operation, hwnd=None):
         if not self._permissions:
@@ -506,8 +538,19 @@ class WindowsBackend(PerceptionBackend, ExecutionBackend):
             return ""
         if control.IsPassword:
             raise PermissionError("Protected field.")
-        if not control.IsEnabled or control.IsOffscreen:
-            raise RuntimeError("Control unavailable.")
+        if control.IsOffscreen:
+            raise RuntimeError("Control off-screen. Inspect the current view.")
+        if not control.IsEnabled:
+            from ..win_visual import DisabledControl
+
+            name = self.action_caption(point)
+            label = f" {name!r}" if name else ""
+            raise DisabledControl(
+                f"Disabled control{label}. Check editability or a blocking dialog. "
+                "Do not retry an unchanged disabled command."
+            )
+        if getattr(self, "_blocked_close", None):
+            self.check_invoke(self._foreground(), control.Name, control.AutomationId)
         return (control.Name or "")[:240]
 
     def icon_controls(self):
@@ -559,6 +602,34 @@ class WindowsBackend(PerceptionBackend, ExecutionBackend):
         if owner != self._foreground():
             raise RuntimeError("Window changed while locating controls.")
         return result
+
+    def checkbox_state(self, point):
+        """Return comparable native evidence, never contents of a text field."""
+        self.check_foreground()
+        self.check_access("read")
+        try:
+            control = self._auto.ControlFromPoint(*point)
+            if (
+                not control
+                or control.ControlTypeName != "CheckBoxControl"
+                or control.IsPassword
+                or not control.IsEnabled
+                or control.IsOffscreen
+            ):
+                return None
+            rect = control.BoundingRectangle
+            x, y = point
+            if not (rect.left <= x < rect.right and rect.top <= y < rect.bottom):
+                return None
+            runtime = tuple(control.GetRuntimeId() or ())
+            label = " ".join((control.Name or "").split())
+            state = control.GetTogglePattern().ToggleState
+            if not runtime or not 0 < len(label) <= 100 or state not in (0, 1):
+                return None
+            bounds = (rect.left, rect.top, rect.right, rect.bottom)
+            return runtime, bounds, label, bool(state)
+        except (COMError, OSError, AttributeError, LookupError, ValueError, TypeError):
+            return None
 
     def action_caption(self, point):
         """Report the actual toolbar/control hit, never an editor's text or value."""
@@ -839,6 +910,8 @@ class WindowsBackend(PerceptionBackend, ExecutionBackend):
 
     def invoke(self, element_id: str) -> None:
         control = self._control(element_id)
+        if getattr(self, "_blocked_close", None):
+            self.check_invoke(self._foreground(), control.Name, control.AutomationId)
         pattern = control.GetPattern(self._auto.PatternId.InvokePattern)
         if pattern is not None:
             if not pattern.Invoke(waitTime=0.05):

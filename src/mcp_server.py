@@ -49,11 +49,13 @@ _ActResult = str | list[str | Image] if _IMAGE_ACTIONS else str
 # FastMCP publishes the function docstring even for arguments hidden by
 # SkipJsonSchema. Advertise only operations available to the active host.
 _WINDOWS_ACT = """Computer Use 操作电脑、点击、输入、滚动、等待或按快捷键。click or move by
-exact target name or current ref. For a named click, gesture can be right,
-middle, double or triple. buttons batches 2..12 names on one fixed panel.
+exact target name or current ref. Named and single image clicks support
+gesture=right, middle, double or triple. buttons batches 2..12 names on one fixed panel.
 For 2..6 independent visible clicks or drags prefer ONE kind="batch", frame and
 steps=[{kind,point:[x,y],target:"description",end_point:[x,y] for drag only}].
-Use one full-window vision. Omit next_frame for batch: result image included.
+Use one full-window vision. For checkboxes use verified centers. Omit next_frame
+for batch: expect a verified checkbox receipt or a result image.
+key/type may use frame for a focus check alone. For visual feedback include frame.
 Prefer next_frame="auto" for visual verification (drag crop or text readback).
 true always requests full feedback. Omit when not needed, e.g. changing windows.
 No submit, sensitive actions, dialogs or dependent steps. On partial progress
@@ -661,6 +663,7 @@ def act(
         return "Finish the active gesture with gesture(action='up')."
     win_view = None
     win_auto = next_frame == "auto"
+    win_feedback = bool(next_frame)
     if sys.platform == "win32":
         if kind == "key" and not keys:
             return ('NOT EXECUTED: missing keys. Supply one chord as a JSON array in keys, '
@@ -687,7 +690,7 @@ def act(
                 or buttons is not None
                 or text is not None
                 or keys is not None
-                or gesture
+                or (gesture and (batch or kind != "click"))
                 or seconds != 1
                 or check
                 or expect_label
@@ -719,7 +722,12 @@ def act(
                     return "NOT EXECUTED: provide point, description and a supported image action."
                 tasks = [
                     SimpleNamespace(
-                        kind=kind, point=point, end_point=end_point, target=target, amount=amount
+                        kind=kind,
+                        point=point,
+                        end_point=end_point,
+                        target=target,
+                        amount=amount,
+                        gesture=gesture,
                     )
                 ]
             _arm_cross(agent)
@@ -734,8 +742,7 @@ def act(
             if not frame and kind in ("key", "type") and window.strip() and _interaction:
                 frame = _interaction.frames.last_id
             if (
-                not next_frame
-                or not frame
+                not frame
                 or not _interaction
                 or kind not in ("key", "type")
                 or action_json is not None
@@ -750,7 +757,10 @@ def act(
                 or (kind == "key" and (target or text is not None or not keys))
                 or (kind == "type" and (not text or keys or (target and not is_ref(target))))
             ):
-                return "NOT EXECUTED: Windows key/type feedback needs a current frame and next_frame=true. Without a frame omit next_frame and verify focus."
+                return (
+                    "NOT EXECUTED: Windows key/type needs a current frame for feedback. "
+                    "Use one chord or focused text. Without frame or window omit next_frame."
+                )
             try:
                 win_view = _interaction.frames.source(
                     agent, frame, _config, window.strip(), keyboard=True
@@ -1010,6 +1020,8 @@ def act(
             )
             if not record.ok:
                 if record.error and record.error.startswith("blocked by safety policy"):
+                    if sys.platform == "win32" and hasattr(agent.backend, "remember_blocked_close"):
+                        agent.backend.remember_blocked_close(action.keys)
                     return (
                         f"BLOCKED by safety policy: {record.error.split(': ', 1)[1]}. "
                         "Stop this operation, including equivalent clicks. Only if the user "
@@ -1073,9 +1085,10 @@ def act(
         if win_view:
             if kind == "type" and "verified by field readback" not in result:
                 return result + " REPLAN. Read the original field before further input."
-            return _interaction.frames.feedback(
-                agent, win_view, window.strip(), result, keyboard=kind == "type", auto=win_auto
-            )
+            if win_feedback:
+                return _interaction.frames.feedback(
+                    agent, win_view, window.strip(), result, keyboard=kind == "type", auto=win_auto
+                )
         if expired_frame:
             result += f" Frame {expired_frame} expired after input."
         feedback = action_json is None and kind in ("click", "set_value") and not next_frame

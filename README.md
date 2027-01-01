@@ -1,6 +1,6 @@
 # computer-use
 
-给 Claude Desktop 第三方模型模式使用的本地桌面 MCP。Claude 当前选中的模型负责决策，`computer` 在本机读取控件、识别局部画面、复核鼠标位置并执行动作。Windows 直接模式提供 11 个工具，分别为 `observe`、`act`、`vision`、`gesture`、`windows`、`switch_app`、`browse`、`excel`、`save_as`、`drag_file` 和 `submit_once`。无需再配置一个模型或复制 Claude 的密钥。
+给 Claude Desktop 第三方模型模式使用的本地桌面 MCP。Claude 当前选中的模型负责决策，`computer` 在本机读取控件、识别局部画面、复核鼠标位置并执行动作。Windows 直接模式提供 12 个工具，分别为 `observe`、`act`、`vision`、`gesture`、`windows`、`switch_app`、`browse`、`excel`、`slides`、`save_as`、`drag_file` 和 `submit_once`。无需再配置一个模型或复制 Claude 的密钥。
 
 [观看 5 秒动效演示](docs/overlay.mp4) · [在本机运行只读演示](#预览与测试)
 
@@ -12,7 +12,7 @@
 
 ## 在 Mac 接入 Claude-3p
 
-macOS 提供 `observe`、`act`、`vision`、`request_access`、`switch_app` 五个直接工具。下文的 `windows`、`gesture`、`browse`、`excel`、`save_as`、`drag_file` 和 `submit_once` 是 Windows 入口。Mac 可以在前台通过 `act` 操作已有控件和可核验的文字目标。
+macOS 提供 `observe`、`act`、`vision`、`request_access`、`switch_app` 五个直接工具。下文的 `windows`、`gesture`、`browse`、`excel`、`slides`、`save_as`、`drag_file` 和 `submit_once` 是 Windows 入口。Mac 可以在前台通过 `act` 操作已有控件和可核验的文字目标。
 
 1. 在 Claude 中完成第三方模型设置，正常退出。把项目保存在长期目录，从该目录运行 `bash install-macos.sh --mac-app --install-skill`。需要 Apple 命令行开发工具，以及 uv 或可用的 python3 和 pip。没有 uv 时，安装器从当前 pip 包源下载固定版本的 uv 到项目的 `.computer-use`。默认由 uv 选择 Python 3.13，按 `uv.lock` 建环境。只测试用 `bash install-macos.sh --no-register`。
 2. 安装器用合成文字检查 RapidOCR，通过标准输入输出启动服务并核对技能、权限预检、工具列表和等待。安装进程有辅助功能权限时，还会读取一次前台控件树。通过后备份并合并 `~/Library/Application Support/Claude-3p/claude_desktop_config.json`。配置只写入本地启动命令和参数，原来的服务和偏好会保留。不要把配置或备份上传到仓库。
@@ -93,7 +93,7 @@ powershell.exe -NoProfile -File .\install.ps1
 3. 对已有的 `%LOCALAPPDATA%\Claude-3p\claude_desktop_config.json` 创建带时间戳的备份，合并 `mcpServers.computer`，保留其他服务和偏好。重复安装同一条目无需重复备份。项目路径变更后需要重新注册。
 4. 重新打开 Claude，创建新会话，在连接器列表确认 **Computer**。可向当前模型发送“只调用 computer 的 act 等待 0.2 秒，不读取屏幕，成功后回复 WAIT_OK”。审计中应有 `kind=wait`、`seconds=0.2` 和 `ok=true`。
 
-MCP 注册名为 `computer`，便携 Skill 名为 `computer-use`。按 [Claude 的命名方式](https://code.claude.com/docs/en/mcp)，完整调用名形如 `mcp__computer__vision`。安装时自动迁移本项目同一路径的 `local_desktop`、`computer-use`、`computer use` 条目，保留其他服务。诊断时在 Claude-3p 的 `logs/main.log` 查看 `Connected to computer (11 tools)`，并确认新会话里实际出现工具调用。
+MCP 注册名为 `computer`，便携 Skill 名为 `computer-use`。按 [Claude 的命名方式](https://code.claude.com/docs/en/mcp)，完整调用名形如 `mcp__computer__vision`。安装时自动迁移本项目同一路径的 `local_desktop`、`computer-use`、`computer use` 条目，保留其他服务。诊断时在 Claude-3p 的 `logs/main.log` 查看 `Connected to computer (12 tools)`，并确认新会话里实际出现工具调用。
 
 只安装和测试可用 `.\install.ps1 -NoRegister`。指定其他配置文件可用 `.\install.ps1 -Config <绝对路径>`。备份位于原文件旁边，可能含有其他服务的敏感配置，请妥善保管。卸载时正常退出 Claude，只移除 `mcpServers.computer` 后再启动。整份恢复旧备份可能覆盖之后的配置修改。
 
@@ -105,7 +105,8 @@ MCP 注册名为 `computer`，便携 Skill 名为 `computer-use`。按 [Claude �
 - 示例为 `act(kind="batch", frame="当前图号", steps=[{"kind":"click","point":[132,98],"target":"左侧开关"},{"kind":"drag","point":[115,192],"end_point":[335,192],"target":"下方滑杆至右端"}])`。用实际画面的坐标和描述替换示例。每批 2 至 6 步。每步前检查原窗口、控件、鼠标、焦点及未缩放的局部像素。点击本身可令目标按钮或复选框获焦，移到无关输入框则中断。
 - Windows 的 `next_frame` 可以省略、设为布尔值或使用 `"auto"`。键盘输入能通过本机读回核对时，自动模式只回文字。完整窗口内成功完成一组拖动时，默认回图会取覆盖所有起终点及边距的局部区域；如果裁剪面积大于窗口的 60%，仍使用整窗。中断或不确定的批次只在原窗口通过验证时返回完整上下文。局部图的图号只能用于其自身坐标，需要继续批量操作时重新获取完整窗口图。明确传 `true` 保持原图的范围和比例。跨窗口、文档切换和一般快捷键通常不需要回图。通过 `agent.windows_batch_feedback` 可将省略回图偏好时的批次策略从默认 `auto` 改成 `full`。仅在需要核对窗口全局布局或批次以外的内容时使用整窗。
 - 小图标的原生中心按本次返回图的像素标注。目标描述与附近可核实的控件矛盾时，工具只返回候选坐标，模型重新判断，不静默更改落点。鼠标按下、拖动过程中和释放后的检查保留。操作后只允许复选框等已核实控件或拖动起终点所属的同一个非编辑区域接收键盘焦点。换窗口、弹出遮挡或失去目标时中止后续步骤。Windows 的 `switch_app` 会在能核对窗口身份时给出直接可用的 `ref`。图像动作的 `.computer-use/interaction.jsonl` 日志记录完成数、是否回图及中断来源类别，不写入控件标题、按键正文或截图。
-- 批次有一张结果图。单独按图操作时，`act` 和 `gesture` 都支持 `frame` 与 `next_frame=true`。单次 `act` 的点击、移动、拖动和滚动使用 `point`、`target`，拖动还需要 `end_point`。多段路径继续用 `gesture`。完整窗口图包含稳定焦点时，按键或向已聚焦的编辑器输入后也能请求同一区域的结果图。客户端应读取 MCP content 中的文本和 PNG 块。Mac 和 Windows 的 `act` 均可返回多种内容，客户端不应依赖单一字符串的 structuredContent。
+- Windows 批次默认按需回图。检测到一组小方框时，在本机用原生控件复核勾选状态和图内中心。只有不同复选框的标识、标签、位置都稳定，且每一项的状态确实翻转时，自动模式才用逐项文字回执代替整图。回执不能证明业务结果，按需要读取页面上实际显示的汇总。若原来悬停的复选框因指针移开而变色，仅在移回后像素校验和控件检查全部通过时继续。明确请求整图、状态不确定或出现部分成功时保留视觉复核。
+- 单独按图操作时，`act` 和 `gesture` 都支持 `frame` 与 `next_frame=true`。单次按图点击也支持 `gesture="double"` 等手势，多击间复核目标。单次 `act` 的点击、移动、拖动和滚动使用 `point`、`target`，拖动还需要 `end_point`。多段路径继续用 `gesture`。完整窗口图包含稳定焦点时，按键或向已聚焦的编辑器输入可只带图号做焦点检查。需要检查界面变化时再带 `next_frame`。客户端应读取 MCP content 中的文本和 PNG 块。Mac 和 Windows 的 `act` 均可返回多种内容，客户端不应依赖单一字符串的 structuredContent。
 - `completed=n/N` 统计已执行且落点附近有变化的步骤，界面真实结果仍由模型核实。未执行、部分完成或效果不明时只处理尚未完成的部分。图号一次消费。窗口身份、几何位置或授权变化时可不回图。不可因为缺少回图就重放动作。
 - Windows 的 `agent.windows_pacing` 默认开启，短文本按 Unicode 组合字符输入，长文本分组。传入整段文字即可。设置为 false 可关闭计划停顿。焦点中断后重新选中原输入框并观察。只有能读取原选区、光标、文本前后文，且同一控件的读回与已发出的前缀一致时，才返回 `READBACK confirmed prefix n/N`。按换行归一为 LF 后的 Unicode 码点计数，核对后只输入剩余后缀。无法确认时保留当前内容。工具不会自动重发。
 - 操作后边缘与真实指针光晕在推理期间保持显示，空闲 5 分钟自动收起。完成后调用 `switch_app(title="")` 主动结束，Esc 可随时停止已激活的操作。用[移交卡](examples/packing-check.html)和[样线](examples/line-proof.html)可复核独立点击、拖动与结果图。该能力不依赖特定应用或模型。参见[Windows 实测数据与限制](docs/windows-frame-validation.md)和[连续拖动与回图对照](docs/windows-drag-feedback.md)。
@@ -151,11 +152,15 @@ MCP 注册名为 `computer`，便携 Skill 名为 `computer-use`。按 [Claude �
 
 ## 跨软件任务
 
+[查看 Windows 下 10 轮浏览器、Excel 和演示文稿实测](docs/windows-office-validation.md)，含逐轮 token、按需回图对照和已知限制。
+
 Windows 版可让模型从应用关闭状态完成网页查证和建表。需要已安装的 Microsoft Edge 或 Chrome，以及可正常打开的 Microsoft Excel 桌面版。依赖安装不会启动这两个应用。
 
 - `browse(url="https://devguide.python.org/versions/", mode="table")` 打开独立可见的浏览器，读取整行数据。用 `query` 筛选多个片段，以竖线分隔。后续省略网址可查询当前页。正文用 `text`，链接用 `links`，仅开页面供图像交互用 `view`。浏览器通过 Playwright 驱动，不复用日常浏览器的登录信息。
 - `excel(filename="时间差", headers=["结束","开始"], rows=[["2025-03-03","2025-03-01"]], difference=["结束","开始","相隔天数"])` 用真实 Microsoft Excel 建表并计算日期差。支持 1 到 200 行、1 到 16 列，拒绝原始公式和覆盖已有文件。保存后重开核对，文件位于 `.computer-use/exports`，附本轮访问过的来源链接。成功后自动关闭本轮专用窗口。中途取消时用 `browse(mode="close")` 清除本轮网址记录和专用浏览器。同一连接中请按顺序完成一批任务。
-- `switch_app(title="窗口标题", query="目标词")` 按完整标题选中已有窗口，校验可见性并绑定窗口与进程。可选 query 仅返回精确匹配的中心点。空标题解除绑定。`launch` 仅适用于计算器、记事本、字符映射表等列出的系统工具。微信只允许复用已有会话，不能再次启动。操作前可通过 `window`、`expect_label`、`expect_region` 复核窗口和标题区。失焦、收件人有歧义、已有草稿或发送结果不明时停止，避免误发和重复发送。
+- `slides` 生成新的可编辑 PPTX。用 `excel` 读回校验后返回的 `table_ref` 和精确列名制作图表，无需重新传数据。图表包含内嵌工作簿，流程图使用独立文本节点和双端吸附的连接箭头。支持 1 至 12 页、每图 1 至 16 行、每条流程 2 至 6 个有序节点。新建下一个表格、释放窗口或结束连接会使旧引用失效。只支持本次新建的表格，不读取任意磁盘文件。
+- 例如用 `slides(filename="交期", table_ref="本次回执中的值", pages=[{"kind":"column","title":"相隔天数","category":"开始","value":"相隔天数"},{"kind":"flow","title":"验收","nodes":["接收","核对","入库"]}])`。允许使用 `column`、`bar`、`line` 或 `flow`，可附加 `note`。默认由本地格式库生成并重开核对文件。`review=true` 还会用桌面 PowerPoint 打开新生成的文件供模型核对，打开失败不重做文稿。桌面编辑功能取决于本机 Office 授权。
+- `switch_app(title="窗口标题", query="目标词")` 按完整标题选中已有窗口，校验可见性并绑定窗口与进程。可选 query 仅返回精确匹配的中心点。空标题解除绑定。`launch` 限于列出的系统工具及已在本机注册的 Excel、PowerPoint。启动只接受固定名称，核对目标进程并优先复用窗口。禁用窗口会提供可核实的同进程弹窗候选，不自动切入。微信只允许复用已有会话，不能再次启动。操作前可通过 `window`、`expect_label`、`expect_region` 复核窗口和标题区。失焦、收件人有歧义、已有草稿或发送结果不明时停止，避免误发和重复发送。
 
 - `submit_once(ticket=…)` 只适用于由操作者在本机事先逐条授权、已写入且核验过的单行草稿。它不生成或补写消息。授权在本机绑定已有窗口、进程、收件人、草稿、可见发出记录与有效期。工具领取授权后才会按一次 Enter，之后无论结果如何均不会自动重试。没有授权文件时该工具不可执行。OCR 检查和本地审计只能证明客户端状态，不能证明收件人已读。该机制不等同于宿主级别的权限隔离。
 

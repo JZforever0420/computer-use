@@ -213,3 +213,16 @@ def test_unconfirmed_result_is_not_retried(scene):
     scene.button.Invoke = lost
     assert scene.run("Next", "invoke").startswith("UNVERIFIED")
     assert scene.button.actions == ["uncertain"]
+
+
+def test_declined_close_blocks_background_invoke_without_hiding_controls(scene):
+    def declined(hwnd, name, automation_id):
+        assert (hwnd, name, automation_id) == (13, "Close", "close-window")
+        raise PermissionError("Window close already blocked")
+
+    scene.button.Name = "Close"
+    scene.button.AutomationId = "close-window"
+    scene.backend.check_invoke = declined
+    assert "Close" in scene.run()
+    assert scene.run("#close-window", "invoke").startswith("BLOCKED:")
+    assert not scene.button.actions

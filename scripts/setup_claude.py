@@ -17,6 +17,7 @@ from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 
 SERVER_NAME = "computer"
+_VISUAL_WINDOWS_SKILL = "18c32b40428722bf7d134d182648dce44a0dc84360c5bc7808b2032a38ea113b"  # f9cdb20
 _FRAME_WINDOWS_SKILL = "a3d75bd9689aa30fb30b376add3009cc1d66efb752f89cd7a57ffb434784d4be"  # 1a4218e
 _PREVIOUS_WINDOWS_SKILL = "64094033afe1983f98b6ac576a5481869aac3973d368a526bcf691e7368b00c3"
 # Exact unmodified Mac skill shipped before switch_app (release 6201192).
@@ -54,6 +55,7 @@ async def check_stdio(entry):
                 {
                     "browse",
                     "excel",
+                    "slides",
                     "switch_app",
                     "submit_once",
                     "vision",
@@ -123,7 +125,7 @@ def install_skill(path: Path, source: Path, *, check_only: bool = False):
             sys.platform == "win32"
             and source.name == "SKILL.md"
             and hashlib.sha256(old.replace(b"\r\n", b"\n")).hexdigest() in {
-                _PREVIOUS_WINDOWS_SKILL, _FRAME_WINDOWS_SKILL,
+                _PREVIOUS_WINDOWS_SKILL, _FRAME_WINDOWS_SKILL, _VISUAL_WINDOWS_SKILL,
             }
         )
         if not upgrade_windows and (

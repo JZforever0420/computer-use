@@ -177,6 +177,11 @@ def background_controls(
     if assessment.level == RiskLevel.HIGH:
         return "BLOCKED: safety policy requires foreground confirmation for this action."
     backend.check_access("control", hwnd)
+    if action == "invoke" and hasattr(backend, "check_invoke"):
+        try:
+            backend.check_invoke(hwnd, ident.name, ident.automation_id)
+        except PermissionError as exc:
+            return f"BLOCKED: {exc}"
     try:
         if (
             not ident.runtime_id

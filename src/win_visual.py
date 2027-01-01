@@ -15,6 +15,10 @@ from pydantic import BeforeValidator, StrictBool
 from .matching import fold
 
 
+class DisabledControl(RuntimeError):
+    """A protected, off-screen or unknown target must never take this shortcut."""
+
+
 def _feedback_mode(value):
     if value == "true":
         return True
@@ -277,3 +281,32 @@ def surface_hint(image):
 
 def visual_hints(image):
     return " ".join(filter(None, (straight_lines(image), surface_hint(image))))
+
+
+def aligned_squares(image):
+    """Small aligned outlines in returned-image pixels. No inferred semantics."""
+    if image.width * image.height > 3_000_000:
+        return []
+    gray = cv2.cvtColor(np.asarray(image), cv2.COLOR_RGB2GRAY)
+    edges = cv2.Canny(cv2.GaussianBlur(gray, (3, 3), 0.65), 35, 85)
+    contours = cv2.findContours(edges, cv2.RETR_LIST, cv2.CHAIN_APPROX_SIMPLE)[0]
+    if len(contours) > 5000:
+        return []
+    candidates = []
+    for contour in contours:
+        x, y, w, h = cv2.boundingRect(contour)
+        if not 10 <= w <= 44 or abs(w - h) > 2 or cv2.contourArea(contour) < w * h * 0.70:
+            continue
+        if len(cv2.approxPolyDP(contour, 0.06 * w * 4, True)) == 4:
+            candidates.append((x + w // 2, y + h // 2, w))
+            if len(candidates) > 80:
+                return []
+    aligned = {
+        (x, y)
+        for x, y, w in candidates
+        if any(
+            abs(w - a) <= 2 and max(abs(x - u), abs(y - v)) > w and min(abs(x - u), abs(y - v)) <= 2
+            for u, v, a in candidates
+        )
+    }
+    return sorted(aligned, key=lambda p: (p[1], p[0]))[:16]

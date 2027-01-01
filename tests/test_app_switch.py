@@ -69,6 +69,7 @@ def desktop(monkeypatch):
             error=OSError,
             EnumWindows=lambda cb, arg: [cb(h, arg) for h in list(d.windows)],
             IsWindowVisible=lambda hwnd: hwnd not in d.hidden,
+            IsWindowEnabled=lambda hwnd: True,
             IsIconic=lambda hwnd: hwnd in d.minimized,
             GetWindowLong=lambda *_: 0,
             GetForegroundWindow=lambda: d.foreground,
@@ -503,3 +504,149 @@ def test_current_ref_requires_exact_foreground_and_preserves_other_refs(desktop)
     desktop.foreground = other.hwnd
     assert app.active_ref(binding, a.title) == ""
     assert not desktop.events
+
+
+@pytest.mark.parametrize(("key", "exe"), [("excel", "excel.exe"), ("powerpoint", "powerpnt.exe")])
+def test_registered_editor_launch_uses_machine_path_without_args(
+    desktop, monkeypatch, tmp_path, key, exe
+):
+    from contextlib import nullcontext
+
+    file = tmp_path / exe.upper()
+    file.touch()
+    views = []
+
+    def opened(root, subkey, reserved, flags):
+        assert root == app.winreg.HKEY_LOCAL_MACHINE
+        assert subkey.endswith("\\App Paths\\" + exe)
+        views.append(flags)
+        if len(views) == 1:
+            raise FileNotFoundError
+        return nullcontext(None)
+
+    monkeypatch.setattr(app.winreg, "OpenKey", opened)
+    monkeypatch.setattr(app.winreg, "QueryValueEx", lambda *a: (f'"{file}"', app.winreg.REG_SZ))
+    monkeypatch.setattr(app.win32api, "ShellExecute", lambda *a: desktop.events.append(a) or 42)
+    app._launch(key)
+    assert len(set(views)) == 2
+    assert desktop.events == [
+        (0, "open", str(file), None, str(tmp_path), app.win32con.SW_SHOWNORMAL)
+    ]
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        r"\\remote\share\powerpnt.exe",
+        r"relative\powerpnt.exe",
+        r"C:\office\other.exe",
+        r'"C:\Office\POWERPNT.EXE" /run',
+    ],
+)
+def test_untrusted_registration_is_never_launched(desktop, monkeypatch, bad):
+    from contextlib import nullcontext
+
+    monkeypatch.setattr(app.winreg, "OpenKey", lambda *a: nullcontext(None))
+    monkeypatch.setattr(app.winreg, "QueryValueEx", lambda *a: (bad, app.winreg.REG_SZ))
+    monkeypatch.setattr(app.Path, "is_file", lambda self: True)
+    with pytest.raises(ValueError, match="registration"):
+        app._launch("powerpoint")
+
+
+def test_registered_editor_skips_splash_and_reuses_document(desktop, monkeypatch):
+    d = desktop
+    monkeypatch.setattr(app, "_process_name", lambda pid: "powerpnt.exe")
+
+    def launch(name):
+        d.events.append(("launch", name))
+        d.windows[2] = replace(d.add(2, "PowerPoint"), cls="SplashWindow")
+
+    def tick(delay):
+        if 2 in d.windows:
+            d.now = (d.now or 0) + 1
+            if d.now == 4:
+                del d.windows[2]
+                d.add(3, "文稿 - PowerPoint")
+
+    monkeypatch.setattr(app, "_launch", launch)
+    monkeypatch.setattr(app.time, "sleep", tick)
+    for _ in range(2):
+        assert app.activate("powerpoint", launch="powerpoint") == "Active window: 文稿 - PowerPoint"
+    assert d.events == [("launch", "powerpoint"), ("focus", 3)]
+
+
+@pytest.mark.parametrize("case", ["dialog", "foreign", "unowned", "hidden", "disabled"])
+def test_disabled_editor_reports_only_own_dialog_without_refocusing(desktop, case):
+    owner = desktop.add(1, "Editor")
+    desktop.add(2, "Alert", pid=88 if case == "foreign" else owner.pid)
+    desktop.foreground = 2
+    if case == "hidden":
+        desktop.hidden.add(2)
+    app.win32gui.IsWindowEnabled = lambda h: h == 2 and case != "disabled"
+    app.win32gui.GetWindow = lambda h, how: 0 if case == "unowned" else 1
+    previous = app.refreshed_ref(owner)
+    result = app.activate(previous)
+    assert result.startswith("NOT EXECUTED: Window disabled")
+    assert ("Alert" in result) == (case == "dialog")
+    assert app.find_window(previous) == 1
+    assert not desktop.events
+    if case == "dialog":
+        assert app.find_window("w2") == 2
+
+
+@pytest.mark.parametrize("case", ["ok", "foreign", "not_foreground", "renamed", "disabled"])
+def test_review_ref_requires_stable_exact_foreground_document(desktop, monkeypatch, case):
+    d = desktop
+    title = "review.pptx - Slides"
+    d.add(1, title if case != "renamed" else "other.pptx - Slides")
+    d.add(2, "Other")
+    d.foreground = 2 if case == "not_foreground" else 1
+    app.win32gui.IsWindowEnabled = lambda h: case != "disabled"
+    monkeypatch.setattr(
+        app, "_process_name", lambda pid: "other.exe" if case == "foreign" else "viewer.exe"
+    )
+    from unittest.mock import Mock
+
+    b = Mock(binding=(1, 11))
+    ref = app.opened_document_ref("review.pptx", "viewer.exe", lambda: None, b)
+    if case == "ok":
+        b.check_access.assert_called_once_with("read", 1)
+        b.bind_current.assert_called_once_with(title)
+        assert app.find_window(ref) == 1
+    else:
+        assert not ref
+        b.bind_current.assert_not_called()
+    assert not d.events
+
+
+def test_review_opens_only_bound_local_output_with_quoted_spaces(desktop, tmp_path, monkeypatch):
+    exe = tmp_path / "viewer.exe"
+    doc = tmp_path / "new file.pptx"
+    monkeypatch.setattr(app, "_registered_path", lambda name: exe)
+    monkeypatch.setattr(app.win32api, "ShellExecute", lambda *a: desktop.events.append(a) or 42)
+    with pytest.raises(ValueError):
+        app.review_presentation(tmp_path / "bad.pptm")
+    app.review_presentation(doc)
+    assert len(desktop.events) == 1 and desktop.events[0][2:4] == (str(exe), f'"{doc}"')
+
+
+def test_denied_close_cannot_be_repeated_by_name_on_same_document(desktop, monkeypatch):
+    from src.backends import windows
+
+    b = windows.WindowsBackend.__new__(windows.WindowsBackend)
+    b._binding = None
+    b._blocked_close = None
+    desktop.add(1, "New report")
+    desktop.add(2, "Window two")
+    desktop.foreground = 1
+    monkeypatch.setattr(windows.win32gui, "GetForegroundWindow", lambda: desktop.foreground)
+    b.remember_blocked_close(["ctrl", "shift", "delete"])
+    b.check_invoke(1, "Close")
+    b.remember_blocked_close(["alt", "f4"])
+    for label, automation in [("Close", ""), ("关闭", ""), ("X", "CloseButton")]:
+        with pytest.raises(PermissionError, match="already blocked"):
+            b.check_invoke(1, label, automation)
+    b.check_invoke(2, "Close")
+    b.check_invoke(1, "Open")
+    desktop.add(1, "Another document")
+    b.check_invoke(1, "Close")

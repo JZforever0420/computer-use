@@ -750,3 +750,131 @@ def test_independent_pointer_stop_latches_for_followup_tools_until_resume(scene)
     tool("observe", mode="tree", resume=True)
     assert not scene.agent.stop_event.is_set() and not scene.frames.last_id
     assert tool("act", kind="key", keys=["left"])[0].text.startswith("executed:")
+
+
+@pytest.mark.parametrize(("gesture", "count"), [("left", 1), ("double", 2), ("triple", 3)])
+def test_visual_clicks_use_native_sequence_guard(scene, gesture, count):
+    result = tool(
+        "act",
+        kind="click",
+        gesture=gesture,
+        frame=scene.frame,
+        point=[30, 20],
+        target="Card",
+        next_frame="auto",
+    )
+    assert token(result) != scene.frame
+    assert scene.b.presses == [(-339, 61)] * count
+
+
+def test_visual_double_click_never_repeats_on_changed_target(scene):
+    scene.b.change = lambda b: b.labels.update({b.cursor: "Other"})
+    result = tool(
+        "act",
+        kind="click",
+        gesture="double",
+        frame=scene.frame,
+        point=[30, 20],
+        target="Card",
+        next_frame="auto",
+    )
+    assert "UNVERIFIED" in result[0].text
+    assert len(scene.b.presses) == 1
+
+
+@pytest.mark.parametrize("feedback", [True, "auto"])
+def test_disabled_control_auto_reports_without_repeat_image(scene, feedback):
+    from src.win_visual import DisabledControl
+
+    scene.b.point_label = Mock(side_effect=DisabledControl("Disabled control 'Insert'"))
+    result = tool(
+        "act", kind="click", frame=scene.frame, point=[30, 20], target="Insert", next_frame=feedback
+    )
+    assert "Disabled control 'Insert'" in result[0].text
+    assert len(result) == (1 if feedback == "auto" else 2)
+    assert not scene.b.presses
+
+
+@pytest.mark.parametrize("case", ["ok", "explicit", "unchanged", "changed", "missing", "duplicate"])
+def test_checkbox_receipt_needs_distinct_stable_controls_and_all_state_changes(scene, case):
+    scene.steps[1] = {"kind": "click", "target": "second", "point": [160, 70]}
+
+    def read(pt):
+        active = pt in scene.b.presses
+        if case == "missing" and active:
+            return None
+        name = "first" if pt[0] < -200 or case == "duplicate" else "second"
+        rid = 77 if active and case == "changed" else pt[0]
+        return (rid,), (0, 0, 10, 10), name, active and case != "unchanged"
+
+    scene.b.checkbox_state = read
+    result = batch(scene, next_frame=True if case == "explicit" else "auto")
+    assert "completed=2/2" in result[0].text
+    assert len(scene.b.presses) == 2
+    if case == "ok":
+        assert len(result) == 1 and "'first'=checked, 'second'=checked" in result[0].text
+        assert not scene.frames.last_id
+    else:
+        assert token(result) != scene.frame
+
+
+@pytest.mark.parametrize("change", ["hover", "different", "new_control"])
+def test_prior_hover_is_restored_only_with_exact_original_evidence(scene, change):
+    scene.steps[1] = {"kind": "click", "target": "second", "point": [160, 70]}
+    b = scene.b
+    second = (-79, 161)
+    b.cursor = second
+    xy = (second[0] + 400, second[1] - 20)
+
+    def read(pt):
+        rid = -1 if b.presses and pt == second and change == "new_control" else pt[0]
+        x, y = pt
+        return (rid,), (x - 8, y - 8, x + 8, y + 8), str(pt), pt in b.presses
+
+    b.checkbox_state = read
+    b.change = lambda _: b.image.putpixel(xy, (230, 230, 230))
+
+    def move(x, y):
+        b.move((x, y))
+        if change == "hover":
+            b.image.putpixel(xy, (255, 255, 255))
+
+    b.move_to = move
+    result = batch(scene)
+    if change == "hover":
+        assert "completed=2/2" in result[0].text and len(b.presses) == 2
+    else:
+        assert "completed=1/2" in result[0].text and len(b.presses) == 1
+
+
+def test_visual_square_centers_are_only_advertised_with_native_evidence(scene):
+    b = scene.b
+    for x in (110, 200, 300):
+        ImageDraw.Draw(b.image).rectangle((x, 98, x + 24, 122), outline="black", width=2)
+    image = tool("vision", window="Board", max_side=480)
+    assert "Verified checkbox centers" not in image[0].text
+
+    def read(pt):
+        return ((pt[0],), (0, 0, 5, 5), "a", False) if pt[0] < -150 else None
+
+    b.checkbox_state = read
+    message = tool("vision", window="Board", max_side=480)[0].text
+    assert "Verified checkbox centers" in message
+    assert message.count("=off") == 2
+
+
+@pytest.mark.parametrize("kind", ["key", "type"])
+@pytest.mark.parametrize("stale", [True, False])
+def test_keyboard_frame_guard_is_independent_of_requesting_an_image(scene, kind, stale):
+    if stale:
+        scene.b.focus = 879
+    args = {"keys": ["right"]} if kind == "key" else {"text": "abc"}
+    old_grabs = scene.b.grab_count
+    result = tool("act", kind=kind, frame=scene.frame, **args)
+    assert len(result) == 1
+    assert scene.b.grab_count == old_grabs
+    if stale:
+        assert "NOT EXECUTED" in result[0].text and not scene.b.typed
+    else:
+        assert "executed:" in result[0].text and "expired" in result[0].text
+        assert len(scene.b.typed) == 1 and not scene.frames.last_id

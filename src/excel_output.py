@@ -16,15 +16,17 @@ from pathlib import Path
 Cell = str | int | float
 
 
-def output_path(folder: Path, filename: str) -> Path:
-    name = filename.removesuffix(".xlsx")
+def output_path(folder: Path, filename: str, *, suffix: str = ".xlsx") -> Path:
+    if suffix not in (".xlsx", ".pptx"):
+        raise ValueError("Unsupported document type")
+    name = filename.removesuffix(suffix)
     if (
         not re.fullmatch(r"[\w -]{1,80}", name)
         or name != name.strip()
         or re.fullmatch(r"(?i)con|prn|aux|nul|com\d|lpt\d", name)
     ):
         raise ValueError("Supply a simple name with no folders or extension")
-    dest = folder.resolve() / (name + ".xlsx")
+    dest = folder.resolve() / (name + suffix)
     if dest.exists():
         raise FileExistsError(f"{dest.name} already exists. Pick another name.")
     return dest
