@@ -10,6 +10,24 @@
 
 [与官方 Computer Use 的逐项对照](docs/computer-use-coverage.md) · [功能覆盖、验收范围与差距](docs/coverage-audit.md)
 
+## 在 Mac 接入 Claude-3p
+
+macOS 提供 `observe`、`act`、`vision`、`request_access` 四个直接工具。下文的 `windows`、`switch_app`、`gesture`、`browse`、`excel`、`save_as`、`drag_file` 和 `submit_once` 是 Windows 入口。Mac 可以在前台通过 `act` 操作已有控件和可核验的文字目标。
+
+1. 在 Claude 中完成第三方模型设置，正常退出。把项目保存在长期目录，从该目录运行 `bash install-macos.sh --mac-app --install-skill`。需要 Apple 命令行开发工具，以及 uv 或可用的 python3 和 pip。没有 uv 时，安装器从当前 pip 包源下载固定版本的 uv 到项目的 `.computer-use`。默认由 uv 选择 Python 3.13，按 `uv.lock` 建环境。只测试用 `bash install-macos.sh --no-register`。
+2. 安装器用合成文字检查 RapidOCR，通过标准输入输出启动服务并核对技能、权限预检、工具列表和等待。安装进程有辅助功能权限时，还会读取一次前台控件树。通过后备份并合并 `~/Library/Application Support/Claude-3p/claude_desktop_config.json`。配置只写入本地启动命令和参数，原来的服务和偏好会保留。不要把配置或备份上传到仓库。
+3. MCP 服务名为 `computer`。Claude Desktop 20.3155.1 保留了内置服务名 `computer-use`。本项目用同名技能和 [Mac 操作说明](src/skills/computer-use/macos.md) 匹配 Computer Use、看屏幕、点击和输入等请求。服务会在握手时下发说明。`--install-skill` 另将技能安装到 `~/.claude/skills/computer-use/SKILL.md`，供本地 Code 会话识别。遇到同名不同内容的文件会停止。省略该参数只注册服务。
+4. 启动 Claude，打开本地新会话，检查连接器 **Computer**。可以输入“请用 Computer Use 等待 0.2 秒，只检查本机权限，不查看屏幕”。在 `.computer-use/audit.jsonl` 核对等待时长和结果。在 `~/Library/Logs/Claude-3p/main.log` 查找 `Connected to computer (4 tools)`，在同目录的 `mcp-server-computer.log` 查看权限预检。工具选择受当前模型、工具开关和权限影响。
+5. `--mac-app` 在 `.computer-use/Computer Use for Claude.app` 创建本机专用入口。它只运行本项目的 MCP 服务，不接受命令行参数。使用本机临时签名，保留原安装目录和虚拟环境。重新编译或迁移后需复查系统授权。只在信任本地源码和依赖的前提下授权。
+6. 在“系统设置 → 隐私与安全性”中用加号选择该应用，按 Command+Shift+G 可粘贴安装器输出的完整应用路径。辅助功能用于读取和操作控件，屏幕与系统音频录制用于截图和 OCR，输入监控用于监听停止键。重启 Claude 后调用 `request_access` 复查。无参数时它只报告当前进程的预检结果。用户同意后，可按需用 `request_access(prompt="accessibility")`、`request_access(prompt="screen_recording")` 或 `request_access(prompt="input_monitoring")` 请求单项缺失的权限。系统决定是否弹窗，用户在系统界面授权。终端、Claude 和本地工具的权限可能不同。
+7. 省略 `--mac-app` 时会直接启动虚拟环境中的 Python。部分 Claude 版本会让系统把权限归到独立进程，单独打开 Claude 的开关仍可能无法操作。可以在同一目录重跑带 `--mac-app` 的安装命令，迁移本项目的旧注册。避免把桌面权限授予通用 Python 解释器。
+
+`observe(mode="tree")` 可在不截屏的情况下读取前台控件。`vision` 只采集前台窗口所在的可见区域，可能包含前方遮挡物，所选模型会收到图片。用 `window` 限制窗口标题，使用 `region` 缩小范围。Mac 桌面坐标按逻辑点计，带图号的局部放大按返回图像的像素计。每次操作前确认目标和焦点。没有暴露可用控件的应用可能无法输入。特定应用的标题、接收人和送达状态需要另行核对。
+
+实机复测用 `.venv/bin/python -m examples.macos_smoke --live --mac-app`。测试 Python 直接入口时省略 `--mac-app`。它会打开独立的 AppKit 窗口，真的移动鼠标、按键、输入、点击和取图，约需数秒。测试只处理带随机标题的临时窗口，结束时关闭它。测试时请勿切换应用。自动测试用 `uv sync --locked --extra dev --inexact` 后运行 `.venv/bin/python -m pytest -q -rs`，详见[实机记录](docs/macos-validation.md)。
+
+卸载时先正常退出 Claude，仅删除上述配置中的 `mcpServers.computer`。如果使用了 `--install-skill`，确认个人技能仍是本项目版本后再移除它。保留其他配置和技能。
+
 ## 在 Windows 接入 Claude-3p
 
 在 Windows 11 x64 上先打开一次 Claude，完成第三方模型配置并正常退出。将仓库放在长期保留的目录，在项目根目录用 PowerShell 运行以下命令。
@@ -164,7 +182,7 @@ uv sync --locked --extra dev --inexact
 .\.venv\Scripts\python.exe -m src.mcp_server
 ```
 
-直接启动 `src.mcp_server` 额外提供 `run_task`，会调用独立配置的模型。独立循环可用 `{"kind":"observe","mode":"both"}` 请求下一次观察。目标缺失或定位失败且确定未触发目标动作时，把失败原因和新界面交回模型。相同画面下重复相同的无效决定、结果不明、接管和权限拦截会结束本次自动执行。自动安装的 Claude 入口固定使用直接模式。macOS 可用 `uv sync --locked --python 3.12` 手动安装，并按系统要求授予辅助功能和屏幕录制权限。当前只在 Windows 上做了实机验收。
+直接启动 `src.mcp_server` 额外提供 `run_task`，会调用独立配置的模型。独立循环可用 `{"kind":"observe","mode":"both"}` 请求下一次观察。目标缺失或定位失败且确定未触发目标动作时，把失败原因和新界面交回模型。相同画面下重复相同的无效决定、结果不明、接管和权限拦截会结束本次自动执行。自动安装的 Claude 入口固定使用直接模式。Mac 实机测试使用直接模式，测试范围见上方的 Mac 安装说明。
 
 ## 用同一份 Skill 测试不同模型
 
