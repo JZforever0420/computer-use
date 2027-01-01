@@ -115,6 +115,37 @@ def _prompt(permission: Permission):
         raise ValueError("Unknown macOS permission")
 
 
+def check_button_name(action, snapshot, control_name=""):
+    """A correct AX hit cannot tell that the model copied an adjacent button's ref."""
+    buttons = [
+        e for e in snapshot.elements
+        if e.enabled and e.role in ("AXButton", "AXCheckBox", "AXRadioButton")
+    ]
+    chosen = next((e for e in buttons if e.id == action.element_id), None)
+    if action.kind != "invoke_element" or chosen is None:
+        if control_name:
+            raise TargetUnavailable("control_name requires a current native button ref.")
+        return
+
+    def canonical(label):
+        return " ".join(label.split()).casefold()
+
+    names = {canonical(s) for s in (chosen.name, *chosen.aliases) if s.strip()}
+    if control_name:
+        if canonical(control_name) not in names:
+            raise TargetUnavailable("The button ref and control_name disagree. No press.")
+        return
+    # Only require a second selector where it distinguishes the alternatives.
+    if names and any(
+        el.id != chosen.id and canonical(el.name) and canonical(el.name) not in names
+        for el in buttons
+    ):
+        raise TargetUnavailable(
+            "Several named buttons. Use the intended exact name as target or supply "
+            "the intended control_name with its current ref. No press."
+        )
+
+
 def bind_action(backend, action, snapshot, *, legacy=False):
     """Resolve implicit input and legacy calls against the current observation, too."""
     if action.kind == "type":

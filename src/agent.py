@@ -231,6 +231,10 @@ class Agent:
                     raise InterruptedError(reason)
                 if action.kind != "wait" and hasattr(self.backend, "check_foreground"):
                     self.backend.check_foreground()
+                    if hasattr(self.backend, "guard_sheet_action"):
+                        self.backend.guard_sheet_action(
+                            action, batch=native_only, frame=frame_target is not None, force=force
+                        )
                 # Permissions, the model and the overlay can all take time.
                 # Never move the cursor back to cover up a stale landing.
                 if pending:

@@ -307,10 +307,13 @@ def act(
     expect_region: list[int] | None = None,
     frame: _FrameArg = "",
     point: _PointArg = None,
+    control_name: _FrameArg = "",
 ) -> str:
     """Computer Use 操作电脑、点击、输入、滚动、等待或按快捷键。click or move by exact target name
     or current ref. Optional click gesture: right, middle, double or triple. buttons
-    batches 2..12 names on one fixed panel. For typing use type at verified focus.
+    batches 2..12 names on one fixed panel. On Mac prefer target=exact button
+    name. Among multiple named buttons, a click by ref requires control_name
+    copied from the intended button. For typing use type at verified focus.
     On Mac, even for 逐字输入 / character-by-character typing, pass the entire
     intended string to ONE type call. The Mac types each character locally.
     Each input expires all refs. Never send separate tool calls per letter.
@@ -343,6 +346,17 @@ def act(
         )
     if gesture and (kind != "click" or buttons is not None or action_json is not None):
         raise ValueError("Use gesture only with a single click target.")
+    if control_name and (
+        sys.platform != "darwin" or kind != "click" or not is_ref(target.strip())
+        or not target.strip().startswith("e") or frame or point is not None
+        or action_json is not None or buttons is not None
+    ):
+        return "NOT EXECUTED: use control_name only with kind=click and a Mac button ref."
+    # A literal name (or a sequence) performs its own tree lookup. Do not
+    # carry a name like "OK" into a new dialog that opened since observation.
+    previous_surface = None
+    if sys.platform == "darwin" and hasattr(agent.backend, "observed_surface"):
+        previous_surface = agent.backend.observed_surface()
     frame_target = None
     if frame or point is not None:
         if sys.platform != "darwin" or _mac_frames is None:
@@ -411,11 +425,21 @@ def act(
                     message += "\n" + _MAC_VISUAL
             return message
 
+    if previous_surface is not None and previous_surface != agent.backend.observed_surface():
+        return _mac_replan(
+            agent, "NOT EXECUTED: dialog or window changed during lookup. Inspect its options.",
+            window, refresh=False,
+        )
     if buttons is None:
         if sys.platform == "darwin":
             from .backends.macos import WindowBindingLost
-            from .macos_tools import bind_action
+            from .macos_tools import bind_action, check_button_name
 
+            if action_json is not None or is_ref(target.strip()):
+                try:
+                    check_button_name(action, _snapshot, control_name)
+                except TargetUnavailable as exc:
+                    return f"NOT EXECUTED: {exc} REPLAN: verify the intended button before clicking."
             try:
                 action = bind_action(agent.backend, action, _snapshot, legacy=action_json is not None)
             except (TargetUnavailable, WindowBindingLost) as exc:
