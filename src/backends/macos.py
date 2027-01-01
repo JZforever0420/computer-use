@@ -63,6 +63,7 @@ _AX_DENIED = (
     "System Settings > Privacy & Security > Accessibility, then retry."
 )
 _SWITCH_PENDING = object()
+_MAX_BOUND_WINDOWS = 64
 
 
 class WindowBindingLost(RuntimeError):
@@ -99,8 +100,9 @@ class MacOSBackend(PerceptionBackend, ExecutionBackend):
         self._ids = itertools.count(1)
         self._window = None
         self._binding = None
-        # A failed switch blocks input without forgetting the last verified document.
-        self._last_binding: _WindowBinding | None = None
+        # Switching apps must not forget the identity of an earlier document.
+        self._bindings: dict[tuple[str, str | None], _WindowBinding] = {}
+        self._last_titles: dict[str, str | None] = {}
         self._observed_focus = None
         self._field_sizes: dict[str, int] = {}
         self._selections: dict[str, tuple[int, int]] = {}
@@ -221,6 +223,8 @@ class MacOSBackend(PerceptionBackend, ExecutionBackend):
             if len(elements) >= max_elements or depth > max_depth:
                 return
             try:
+                if self._on_sheet(self._window) and not self._sheet_member(element, self._window):
+                    return
                 role = self._attr(element, self._as.kAXRoleAttribute) or ""
                 if role == "AXSecureTextField" or (role in _TEXT and self._secure(element)):
                     return  # never read a password field's value or descendants
@@ -302,15 +306,43 @@ class MacOSBackend(PerceptionBackend, ExecutionBackend):
         app = self._focused_app(candidate)
         return self._attr(app, self._as.kAXFocusedWindowAttribute) if app else None
 
+    def _sheets(self, parent):
+        return [
+            child for child in self._attr(parent, "AXChildren", strict=True) or []
+            if self._attr(child, "AXRole", strict=True) == "AXSheet"
+        ]
+
+    def _surface(self, parent, pid):
+        """Keep the document as the identity, but expose only its one attached sheet."""
+        if (
+            self._as.AXUIElementGetPid(parent, None) != (0, pid)
+            or self._attr(parent, "AXRole", strict=True) != "AXWindow"
+            or self._attr(parent, "AXMinimized", strict=True)
+            or self._attr(parent, "AXModal", strict=True)
+        ):
+            return None
+        sheets = self._sheets(parent)
+        if not sheets:
+            return parent
+        sheet = sheets[0]
+        if (
+            len(sheets) != 1 or self._as.AXUIElementGetPid(sheet, None) != (0, pid)
+            or self._attr(sheet, "AXParent", strict=True) != parent
+            or self._attr(sheet, "AXWindow", strict=True) != parent
+            or self._attr(sheet, "AXMinimized", strict=True) or self._sheets(sheet)
+        ):
+            return None
+        return sheet
+
     def _focused_window(self):
         window = self._front_window()
-        if self._binding is None:
+        binding = self._binding
+        if binding is None:
             return window
         if (
-            self._binding is _SWITCH_PENDING
-            or self._binding.window != window
-            or not self._window_available(window, self._binding.pid)
-            or self._attr(window, self._as.kAXTitleAttribute, strict=True) != self._binding.title
+            binding is _SWITCH_PENDING or window is None
+            or self._surface(binding.window, binding.pid) != window
+            or self._attr(binding.window, "AXTitle", strict=True) != binding.title
             or not self._focus_in_window(self.focus_token(), window)
         ):
             raise WindowBindingLost(
@@ -319,7 +351,38 @@ class MacOSBackend(PerceptionBackend, ExecutionBackend):
             )
         return window
 
+    def observed_surface(self):
+        """The last observed document or sheet, without following a new foreground."""
+        return _AXRef(self._window) if self._window is not None else None
+
+    def _on_sheet(self, window):
+        return isinstance(self._binding, _WindowBinding) and self._binding.window != window
+
+    def _sheet_member(self, element, sheet):
+        """AXWindow of a sheet control is the *parent*, not the input surface."""
+        if element == sheet:
+            return True
+        if element is None:
+            return False
+        parent = self._attr(sheet, "AXParent", strict=True)
+        err, pid = self._as.AXUIElementGetPid(sheet, None)
+        if (
+            err or not pid or self._as.AXUIElementGetPid(element, None) != (0, pid)
+            or self._attr(element, "AXWindow", strict=True) != parent
+            or self._attr(element, "AXTopLevelUIElement", strict=True) != sheet
+        ):
+            return False
+        for _ in range(16):
+            element = self._attr(element, "AXParent", strict=True)
+            if element == sheet:
+                return True
+            if element is None or element == parent:
+                break
+        return False
+
     def _focus_in_window(self, field, window):
+        if self._attr(window, "AXRole", strict=True) == "AXSheet":
+            return self._sheet_member(field, window)
         if field is None or field == window:
             return True
         for name in (self._as.kAXWindowAttribute, self._as.kAXTopLevelUIElementAttribute):
@@ -327,18 +390,6 @@ class MacOSBackend(PerceptionBackend, ExecutionBackend):
             if owner is not None and owner != window:
                 return False
         return True
-
-    def _window_available(self, window, pid):
-        api = self._as
-        return (
-            api.AXUIElementGetPid(window, None) == (0, pid)
-            and not self._attr(window, api.kAXMinimizedAttribute, strict=True)
-            and not self._attr(window, api.kAXModalAttribute, strict=True)
-            and not any(
-                self._attr(child, api.kAXRoleAttribute, strict=True) == "AXSheet"
-                for child in self._attr(window, api.kAXChildrenAttribute, strict=True) or []
-            )
-        )
 
     def _select_running_window(self, bundle_id, title, *, original=None):
         from AppKit import NSRunningApplication
@@ -373,7 +424,10 @@ class MacOSBackend(PerceptionBackend, ExecutionBackend):
         if len(matches) != 1:
             raise TargetUnavailable("Need one matching window. Specify its exact full title.")
         window = matches[0]
-        if not self._window_available(window, pid):
+        surface = self._surface(window, pid)
+        if surface is None or (
+            surface != window and self._attr(app, "AXFocusedWindow", strict=True) != surface
+        ):
             raise TargetUnavailable("Window unavailable, minimized or blocked by a dialog.")
         return running, app, window
 
@@ -392,10 +446,11 @@ class MacOSBackend(PerceptionBackend, ExecutionBackend):
                     or running.bundleURL() != launched.bundleURL()
                 ):
                     break
-                if running.isFinishedLaunching() and self._front_window(app) == window:
-                    if previous == window:
+                surface = self._surface(window, running.processIdentifier())
+                if surface and running.isFinishedLaunching() and self._front_window(app) == surface:
+                    if previous == (window, surface):
                         return running, app, window
-                    previous = window
+                    previous = window, surface
                     continue
             except (TargetUnavailable, WindowBindingLost):
                 pass  # No AX window yet, or a transient startup dialog.
@@ -417,18 +472,23 @@ class MacOSBackend(PerceptionBackend, ExecutionBackend):
         if self._binding is not _SWITCH_PENDING:
             self.begin_switch()
         if bundle_id == "" and not title and not launch:
-            self._binding = self._last_binding = None
+            self._binding = None
+            self._bindings.clear()
+            self._last_titles.clear()
             return "Released the selected window. Observe again before input."
         if not bundle_id.strip() or (title and not title.strip()):
             raise TargetUnavailable("Provide a bundle ID and, optionally, a full window title.")
         if not self._as.AXIsProcessTrusted():
             raise PermissionError(_AX_DENIED)
         api = self._as
-        # Re-selecting the same app and title (or omitting the title) resumes
-        # the exact AX window. A replacement with the same name is a new target.
-        original = self._last_binding
-        if original and (bundle_id != original.bundle_id or (title and title != original.title)):
-            original = None
+        # An omitted title resumes the most recent successful selection in this app.
+        original = self._bindings.get((bundle_id, title or self._last_titles.get(bundle_id)))
+        if original is None and len(self._bindings) >= _MAX_BOUND_WINDOWS:
+            # Evicting an old identity could silently authorize a same-name replacement.
+            raise TargetUnavailable(
+                "Window limit reached. No new target selected. Finish the current task "
+                "before releasing its window selections."
+            )
         launched = None
         if launch and original is None:
             from .mac_launch import launch_if_needed
@@ -450,12 +510,15 @@ class MacOSBackend(PerceptionBackend, ExecutionBackend):
         ):
             raise TargetUnavailable("Application or window changed before activation.")
         self._check_stop()
-        if launched is None and self._attr(app, api.kAXFocusedWindowAttribute) != window:
-            if api.AXUIElementPerformAction(window, api.kAXRaiseAction):
+        surface = self._surface(window, running.processIdentifier())
+        if surface is None:
+            raise TargetUnavailable("Window changed before activation.")
+        if launched is None and self._attr(app, api.kAXFocusedWindowAttribute) != surface:
+            if surface != window or api.AXUIElementPerformAction(window, api.kAXRaiseAction):
                 raise TargetUnavailable("Cannot raise the selected window.")
         self._check_stop()
-        if launched is None and self._front_window(app) != window:
-            if running.isTerminated() or not self._window_available(window, running.processIdentifier()):
+        if launched is None and self._front_window(app) != surface:
+            if running.isTerminated() or self._surface(window, running.processIdentifier()) != surface:
                 raise TargetUnavailable("Window changed before activation.")
             self._check_stop()
             if api.AXUIElementSetAttributeValue(app, api.kAXFrontmostAttribute, True):
@@ -465,14 +528,14 @@ class MacOSBackend(PerceptionBackend, ExecutionBackend):
             self._pause(delay)
             if running.isTerminated() or self._attr(window, api.kAXTitleAttribute) != expected:
                 break
-            if self._front_window(app) != window:
+            if self._front_window(app) != surface:
                 continue
-            if not self._window_available(window, running.processIdentifier()):
+            if self._surface(window, running.processIdentifier()) != surface:
                 break
             field = self._attr(app, api.kAXFocusedUIElementAttribute, strict=True)
-            if not self._focus_in_window(field, window):
+            if not self._focus_in_window(field, surface):
                 break
-            detail = ""
+            detail = " Attached sheet in front. Inspect its controls." if surface != window else ""
             if (
                 field is not None and self._attr(field, api.kAXWindowAttribute) == window
                 and self._attr(field, api.kAXRoleAttribute) in _TEXT and not self._secure(field)
@@ -480,18 +543,20 @@ class MacOSBackend(PerceptionBackend, ExecutionBackend):
                 # AXTextArea contents can be large or private. Only report emptiness.
                 size = self._attr(field, api.kAXNumberOfCharactersAttribute)
                 if isinstance(size, int) and size >= 0:
-                    detail = f" Focused text field empty={size == 0}."
+                    detail += f" Focused text field empty={size == 0}."
             if (
-                self._front_window(app) != window
+                self._front_window(app) != surface
                 or self._attr(window, api.kAXTitleAttribute, strict=True) != expected
                 or self._attr(app, api.kAXFocusedUIElementAttribute, strict=True) != field
             ):
                 break
             self._check_stop()
-            self._binding = self._last_binding = _WindowBinding(
+            self._binding = _WindowBinding(
                 app, window, running.processIdentifier(), bundle_id, expected
             )
-            self._window = window
+            self._bindings[bundle_id, expected] = self._binding
+            self._last_titles[bundle_id] = expected
+            self._window = surface
             prefix = "Launched. " if launched is not None else ""
             return f"{prefix}Active window {bundle_id} / {expected!r}.{detail} Observe to verify focus."
         raise TargetUnavailable("Could not verify the foreground window. No input sent.")
@@ -505,14 +570,25 @@ class MacOSBackend(PerceptionBackend, ExecutionBackend):
             window = self._focused_window()
         except WindowBindingLost:
             return False
+        if self._on_sheet(window):
+            window = self._binding.window
         return bool(
             window
             and label.casefold()
             in str(self._attr(window, self._as.kAXTitleAttribute) or "").casefold()
         )
 
+    def _check_unbound_sheet(self, window):
+        # Don't traverse a different app on a failed guard. Check only a new
+        # observation or the same verified foreground window.
+        if self._binding is None and window is not None and (
+            self._attr(window, "AXRole", strict=True) == "AXSheet" or self._sheets(window)
+        ):
+            raise WindowBindingLost("Attached dialog. Select the parent app with switch_app.")
+
     def remember_window(self):
         current = self._focused_window()
+        self._check_unbound_sheet(current)
         if current != self._window:
             self.invalidate_observation()
         self._window = current
@@ -521,6 +597,7 @@ class MacOSBackend(PerceptionBackend, ExecutionBackend):
         current = self._focused_window()
         if current is None or (self._window is not None and self._window != current):
             raise WindowBindingLost("Foreground window changed or unavailable. Observe again.")
+        self._check_unbound_sheet(current)
         self._window = current
 
     def capture(self, region=None):
@@ -561,7 +638,8 @@ class MacOSBackend(PerceptionBackend, ExecutionBackend):
         except KeyError:
             raise TargetUnavailable(f"Unknown element {element_id!r}. Observe again.") from None
         if (
-            self._attr(control, self._as.kAXRoleAttribute) != role
+            (self._on_sheet(self._window) and not self._sheet_member(control, self._window))
+            or self._attr(control, self._as.kAXRoleAttribute) != role
             or not self._enabled(control)
             or (role in _TEXT and self._secure(control))
             or self._label(control, role) != title
@@ -717,6 +795,8 @@ class MacOSBackend(PerceptionBackend, ExecutionBackend):
             ):
                 err, hit = self._as.AXUIElementCopyElementAtPosition(app, *point, None)
                 self.check_foreground()
+        if self._on_sheet(self._window) and (err or not self._sheet_member(hit, self._window)):
+            raise RuntimeError("Target is outside the attached sheet or covered.")
         if err or hit is None or (
             hit != self._window
             and self._attr(hit, self._as.kAXWindowAttribute) != self._window
@@ -753,6 +833,8 @@ class MacOSBackend(PerceptionBackend, ExecutionBackend):
             if role in _INTERACTIVE or role == "AXStaticText":
                 labels.append(self._label(hit, role))
             hit = self._attr(hit, self._as.kAXParentAttribute, strict=True)
+        if self._on_sheet(self._window) and not any(labels):
+            raise TargetUnavailable("Unidentified sheet target. Inspect the current options.")
         return tuple(labels)
 
     def control_point(self, element_id, point):
@@ -915,7 +997,8 @@ class MacOSBackend(PerceptionBackend, ExecutionBackend):
             return (
                 self._focused_window() == pending.window
                 and self.focus_token() == control
-                and self._attr(control, self._as.kAXWindowAttribute) == pending.window
+                and (self._on_sheet(pending.window)
+                     or self._attr(control, self._as.kAXWindowAttribute) == pending.window)
                 and self._focus_in_window(control, pending.window)
                 and self._attr(control, self._as.kAXRoleAttribute) in _TEXT
                 and self._enabled(control) and not self._secure(control)
@@ -995,7 +1078,7 @@ class MacOSBackend(PerceptionBackend, ExecutionBackend):
         sides = self._selection_sides(before, expected)
         recoverable = (
             sides is not None
-            and self._attr(control, self._as.kAXWindowAttribute) == window
+            and (self._on_sheet(window) or self._attr(control, self._as.kAXWindowAttribute) == window)
             and self._focus_in_window(control, window)
         )
         selected = self._as.kAXSelectedTextAttribute
@@ -1071,6 +1154,37 @@ class MacOSBackend(PerceptionBackend, ExecutionBackend):
         api.CGEventPost(api.kCGHIDEventTap, down)
         api.CGEventPost(api.kCGHIDEventTap, up)
 
+    def guard_sheet_action(self, action, *, batch, frame, force=False):
+        if not self._on_sheet(self._window):
+            return
+        if action.kind in ("invoke_element", "click"):
+            if action.kind == "invoke_element":
+                control = self._element(action.element_id)
+                role = self._elements[action.element_id][1]
+                labels = [self._label(control, role)]
+                if role in ("AXButton", "AXCheckBox", "AXRadioButton") and not any(labels):
+                    raise TargetUnavailable("Unidentified sheet control. Check its visible label.")
+            else:
+                labels = self.point_labels((action.x, action.y)) if frame else []
+            if not force and any(
+                name.casefold().strip().rstrip("….") in {
+                    "replace", "替换", "don't save", "don’t save", "不存储", "不保存",
+                }
+                for name in labels
+            ):
+                raise PermissionError("blocked by safety policy: confirm overwriting or losing edits")
+        # Return, Space or a shortcut could activate an unrelated default
+        # button. A sequence could continue on the next sheet. Keep explicit
+        # single controls and model-selected points with native label checks.
+        if (
+            batch or action.kind == "key" or action.gesture not in (None, "left")
+            or (action.kind == "click" and not frame)
+            or (action.kind == "type" and any(c in action.text for c in "\r\n\t"))
+        ):
+            raise TargetUnavailable(
+                "Attached sheet. Inspect its current options and choose one explicit control."
+            )
+
     def require_key_focus(self):
         """An MCP key must refer to a stable focus from a real observation."""
         if self._observed_focus is None or self.focus_token() != self._observed_focus:
@@ -1081,6 +1195,8 @@ class MacOSBackend(PerceptionBackend, ExecutionBackend):
         if isinstance(keys, str):
             raise TypeError("press expects a list of key names, e.g. ['enter']; got a bare string")
         self.check_foreground()
+        if self._on_sheet(self._window):
+            raise TargetUnavailable("Use an explicit control in this sheet. No key pressed.")
         focus = self.focus_token()
         if focus is None or (self._observed_focus is not None and self._observed_focus != focus):
             raise TargetUnavailable("Keyboard focus changed. No key pressed.")
