@@ -54,6 +54,8 @@ def _get_agent() -> Agent:
         if sys.platform == "darwin" and (_config.safety.apps or _config.safety.drop_targets):
             raise RuntimeError("Windows per-app policies cannot be enforced on macOS. Access blocked.")
         backend = create_backend()
+        if sys.platform == "darwin":
+            backend.paced = cfg.macos_pacing
         if hasattr(backend, "set_permissions"):
             backend.set_permissions(_config.safety)
         view = EdgeView(
@@ -230,8 +232,10 @@ def act(
 ) -> str:
     """Computer Use 操作电脑、点击、输入、滚动、等待或按快捷键。click or move by exact target name
     or current ref. Optional click gesture: right, middle, double or triple. buttons
-    batches 2..12 names on one fixed panel. set_value edits a field; type inserts
-    text at the verified focus. key takes one chord in keys (e.g. ["command","f"] on macOS), scroll takes target and amount,
+    batches 2..12 names on one fixed panel. For typing use type at verified focus.
+    On Mac, type uses visible paced input and pointer moves are smooth by default.
+    set_value replaces the whole field in one operation. key takes one chord
+    in keys (e.g. ["command","f"] on macOS), scroll takes target and amount,
     wait takes seconds. window guards a title fragment or ref. check looks for
     a label. Changed controls are fresh observations with usable refs. verify reports
     pixel changes. expect_label checks an exact label

@@ -82,6 +82,10 @@ def _main(commands, hotkey):
                         if cmd[0] == "quit":
                             return
                         scene.update(cmd, now, mouse)
+                        if cmd[0] == "cursor":
+                            # Follow the real system pointer as it moves. A second
+                            # animated cursor would reach the target before it.
+                            scene.target = None
                 except queue.Empty:
                     pass
                 x, y = scene.target or mouse
