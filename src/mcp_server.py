@@ -43,6 +43,8 @@ _FrameArg = str if _IMAGE_ACTIONS else SkipJsonSchema[str]
 _ControlNameArg = str if sys.platform == "darwin" else SkipJsonSchema[str]
 _PointArg = list[StrictInt] | None if _IMAGE_ACTIONS else SkipJsonSchema[list[StrictInt] | None]
 _NextFrameArg = StrictBool if _IMAGE_ACTIONS else SkipJsonSchema[StrictBool]
+if sys.platform == "win32":
+    from .win_visual import FeedbackMode as _NextFrameArg
 _ActResult = str | list[str | Image] if _IMAGE_ACTIONS else str
 # FastMCP publishes the function docstring even for arguments hidden by
 # SkipJsonSchema. Advertise only operations available to the active host.
@@ -51,16 +53,17 @@ exact target name or current ref. For a named click, gesture can be right,
 middle, double or triple. buttons batches 2..12 names on one fixed panel.
 For 2..6 independent visible clicks or drags prefer ONE kind="batch", frame and
 steps=[{kind,point:[x,y],target:"description",end_point:[x,y] for drag only}].
-Use the latest full window vision. A batch returns one new image. Inspect it.
+Use one full-window vision. Omit next_frame for batch: result image included.
+Prefer next_frame="auto" for visual verification (drag crop or text readback).
+true always requests full feedback. Omit when not needed, e.g. changing windows.
 No submit, sensitive actions, dialogs or dependent steps. On partial progress
 reassess only what remains. Single click, move, drag or scroll also accept
-frame, point, target and end_point for drag. Use next_frame=true with frame
-for visual feedback, including after key/type. Reuse the new image and ID.
+frame, point, target and end_point for drag. Reuse the new image and ID.
 For multi-point paths, modifiers or key sequences use gesture.
 Pass the entire intended text once. Local typing preserves grapheme clusters.
 After interruption, check READBACK and only type the confirmed missing suffix.
 set_value replaces a field. type inserts text at verified focus. key takes one
-chord in keys. scroll takes target and amount. wait takes seconds.
+chord in keys, for example keys=["ctrl","f"]. scroll takes target and amount. wait takes seconds.
 window guards a title fragment or ref. check looks for a label. Changed controls
 and observed are fresh refs. verify reports pixel changes. expect_label checks
 an exact label in expect_region [x,y,w,h]. force requires explicit approval."""
@@ -648,7 +651,11 @@ def act(
     if _interaction and _interaction.mouse.held:
         return "Finish the active gesture with gesture(action='up')."
     win_view = None
+    win_auto = next_frame == "auto"
     if sys.platform == "win32":
+        if kind == "key" and not keys:
+            return ('NOT EXECUTED: missing keys. Supply one chord as a JSON array in keys, '
+                    'for example ["ctrl","f"]. Never infer keys from text or a screenshot.')
         if control_name:
             return (
                 "NOT EXECUTED: Windows controls use a name or ref. For images use a frame gesture."
@@ -1052,7 +1059,7 @@ def act(
             if kind == "type" and "verified by field readback" not in result:
                 return result + " REPLAN. Read the original field before further input."
             return _interaction.frames.feedback(
-                agent, win_view, window.strip(), result, keyboard=kind == "type"
+                agent, win_view, window.strip(), result, keyboard=kind == "type", auto=win_auto
             )
         if expired_frame:
             result += f" Frame {expired_frame} expired after input."

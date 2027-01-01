@@ -9,7 +9,6 @@ from datetime import UTC, datetime
 from typing import Literal
 
 from mcp.server.fastmcp import Image
-from pydantic import StrictBool
 
 from .execution import tab_feedback, tab_focus
 from .gestures import Gestures, SequenceInterrupted, key_sequence, normalize_keys
@@ -17,7 +16,8 @@ from .models import Action
 from .pointer_guard import pointer_identity
 from .safety import RiskLevel
 from .targeting import check_repeat_target
-from .win_frames import WindowsFrames
+from .win_frames import WindowsFrames, drag_crop
+from .win_visual import FeedbackMode
 
 Motion = Literal[
     "drag",
@@ -199,7 +199,7 @@ class Interaction:
             drop_window: str = "",
             track_fraction: float | None = None,
             dismiss_after: float | None = None,
-            next_frame: StrictBool = False,
+            next_frame: FeedbackMode = False,
         ) -> str | list[str | Image]:
             """Computer Use 拖动、拖拽、放下、点击、鼠标和按键操作。Real pointer or keyboard input. Use the latest vision frame and
             points=[[x,y],...] in that image. drag takes start, optional waypoints,
@@ -216,8 +216,8 @@ class Interaction:
             For separate presses on a fixed panel use key with window and sequence instead
             (1..24 entries, e.g. ["2","3","tab","ctrl+a"]). hold_key uses seconds.
             scroll uses direction and amount.
-            Optional ctrl,shift,alt modifiers. Use next_frame=true with a window frame for
-            immediate result images. For independent image steps use act batch. Never replay blindly."""
+            Optional ctrl,shift,alt modifiers. Use next_frame="auto" with a frame for a drag result crop.
+            Use true for a matching full result image. For independent image steps use act batch. Never replay blindly."""
             agent = get_agent()
             start = time.monotonic()
             b = agent.backend
@@ -244,6 +244,11 @@ class Interaction:
 
             try:
                 agent._wait(0)
+                if action in ("key", "hold_key") and not keys and sequence is None:
+                    keep_frame = not was_held
+                    raise ValueError(
+                        'No input: missing keys. Specify one chord as keys=["ctrl","f"], not modifiers alone.'
+                    )
                 if next_frame:
                     # A keyboard action has no coordinates to reinterpret.
                     # Reuse only a still valid focus-checked image in the named window.
@@ -539,6 +544,10 @@ class Interaction:
                         window,
                         f"executed: {message}",
                         delay=0.08 if before else 0.16,
+                        auto=next_frame == "auto",
+                        region=drag_crop(feedback.state, xy)
+                        if action == "drag" and next_frame == "auto"
+                        else None,
                     )
                     keep_frame = isinstance(answer, list)
                     return answer

@@ -17,6 +17,7 @@ from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 
 SERVER_NAME = "computer"
+_FRAME_WINDOWS_SKILL = "a3d75bd9689aa30fb30b376add3009cc1d66efb752f89cd7a57ffb434784d4be"  # 1a4218e
 _PREVIOUS_WINDOWS_SKILL = "64094033afe1983f98b6ac576a5481869aac3973d368a526bcf691e7368b00c3"
 # Exact unmodified Mac skill shipped before switch_app (release 6201192).
 _PREVIOUS_MAC_SKILL = "3bacbc1aee3022012f3294819cb4198e1631e4b8fea4af16075b78b22f378967"
@@ -121,7 +122,9 @@ def install_skill(path: Path, source: Path, *, check_only: bool = False):
         upgrade_windows = (
             sys.platform == "win32"
             and source.name == "SKILL.md"
-            and hashlib.sha256(old.replace(b"\r\n", b"\n")).hexdigest() == _PREVIOUS_WINDOWS_SKILL
+            and hashlib.sha256(old.replace(b"\r\n", b"\n")).hexdigest() in {
+                _PREVIOUS_WINDOWS_SKILL, _FRAME_WINDOWS_SKILL,
+            }
         )
         if not upgrade_windows and (
             sys.platform != "darwin" or source.name != "macos.md"

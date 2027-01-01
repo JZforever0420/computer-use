@@ -585,7 +585,9 @@ class Gestures:
             return f"{action} x{repeat}"
 
         if points and action not in ("move", "up"):
-            move(points[0])
+            # A paced approach can already be at the start via SetCursorPos.
+            # Deliver a real uncoalesced MOVE before pressing on a canvas.
+            move(points[0], refresh=action == "drag" and not cross_window)
             pause(0.09 if cross_window else 0.035)
         if cross_window:
             source, destination = io.foreground(), io.window_at(points[-1])
@@ -595,7 +597,7 @@ class Gestures:
             down("button", "middle" if middle_path else "left")
             if action == "down":
                 return f"down @ {self._expected}, automatic release in {self._timeout:g}s"
-            pause(0.11 if cross_window or (action == "drag" and len(points) > 2) else 0.045)
+            pause(0.11 if action == "drag" else 0.045)
         if action in ("drag", "move", "up") or middle_path:
             # On re-entry after an app switch the cursor may already be over the
             # target. Deliver a real MOVE even if the path has no displacement.

@@ -483,3 +483,137 @@ def test_implicit_key_view_does_not_authorize_focus_change(scene):
     scene.b.focus = 98
     result = tool("act", kind="key", keys=["left"], next_frame=True, window="Board")
     assert result[0].text.startswith("NOT EXECUTED") and not scene.b.typed
+
+
+def test_three_independent_drags_refresh_each_start_and_return_local_result(scene):
+    steps = [
+        {"kind": "drag", "point": [50, y], "end_point": [end, y], "target": "separate segment"}
+        for y, end in [(24, 164), (45, 128), (66, 92)]
+    ]
+    b = scene.b
+    b.paced = True
+    b.move_to = lambda x, y: setattr(b, "cursor", (x, y))
+    events = []
+
+    def motion(p):
+        events.append(p)
+        b.cursor = p
+
+    b.move = motion
+    scene.steps = steps
+    result = batch(scene)
+    assert "completed=3/3" in result[0].text and token(result) != scene.frame
+    assert b.presses == [(-299, 69), (-299, 111), (-299, 153)]
+    for p in b.presses:
+        assert p in events
+    view = scene.frames.evidence
+    assert not view.full and "Local result" in result[0].text
+    x, y, w, h = view.state.bounds
+    assert w * h < 480 * 240 * 0.6
+    assert all(x <= a < x + w and y <= c < y + h for a, c in b.presses)
+
+
+def test_click_with_native_conflict_refuses_without_retargeting(scene):
+    b = scene.b
+    b.action_caption = lambda point: "Triangle"
+    b.icon_controls = lambda: [("Line", (-351, 31, -327, 53)), ("Triangle", (-351, 55, -327, 77))]
+    result = tool("act", kind="click", frame=scene.frame, point=[30, 20], target="Line tool")
+    assert not b.presses
+    assert "NOT EXECUTED" in result[0].text and "(30, 11)" in result[0].text
+    assert "conflicts" in result[0].text
+
+
+def test_unexpected_close_is_never_an_implicit_match(scene):
+    scene.b.action_caption = lambda p: "关闭"
+    scene.b.icon_controls = list
+    reply = tool("act", kind="click", frame=scene.frame, point=[30, 20], target="文件菜单")
+    assert "NOT EXECUTED" in reply[0].text and not scene.b.presses
+
+
+@pytest.mark.parametrize("feedback,expected_image", [(True, True), ("auto", False)])
+def test_only_auto_omits_image_after_verified_text(scene, feedback, expected_image):
+    reply = tool("act", kind="type", frame=scene.frame, next_frame=feedback, text="abc")
+    assert len(reply) == (2 if expected_image else 1)
+    assert scene.b.typed == ["abc"] and "verified" in reply[0].text
+    assert bool(scene.frames.last_id) == expected_image
+
+
+def test_explicit_batch_image_keeps_full_coordinates(scene):
+    scene.steps = [
+        {"kind": "drag", "point": [50, y], "end_point": [115, y], "target": "move"}
+        for y in (21, 66)
+    ]
+    reply = batch(scene, next_frame=True)
+    assert token(reply) != scene.frame and scene.frames.evidence.full
+    assert scene.frames.evidence.state.size == (240, 120)
+
+
+def test_parallel_geometry_only_reports_observed_spans():
+    from src.win_visual import straight_lines
+
+    picture = Image.new("RGB", (500, 280), "white")
+    assert not straight_lines(picture)
+    for y, end in [(30, 423), (100, 300), (170, 180)]:
+        ImageDraw.Draw(picture).line([(35, y), (end, y)], fill="black", width=3)
+    hint = straight_lines(picture)
+    assert "(30, 35, 423)" in hint and "(170, 35, 180)" in hint
+    assert "x,y1,y2" in straight_lines(picture.transpose(Image.Transpose.ROTATE_90))
+
+
+@pytest.mark.parametrize("next_value", ["true", "false", "auto"])
+def test_quoted_feedback_compatibility_only_for_explicit_modes(scene, next_value):
+    reply = tool(
+        "act", kind="click", frame=scene.frame, point=[30, 20], target="box", next_frame=next_value
+    )
+    assert len(reply) == (1 if next_value == "false" else 2)
+    assert scene.b.presses == [(-339, 61)]
+
+
+def test_invalid_feedback_never_selects_a_default(scene):
+    from pydantic import TypeAdapter, ValidationError
+
+    from src.win_visual import FeedbackMode
+
+    for invalid in (1, "yes", "no", "AUTO", []):
+        with pytest.raises(ValidationError):
+            TypeAdapter(FeedbackMode).validate_python(invalid)
+
+
+def test_projected_hint_coordinates_use_local_scale_ignore_credentials_and_duplicates():
+    from src.win_visual import button_hints, projected_icons
+
+    state = SimpleNamespace(bounds=(-300, 0, 900, 600), size=(300, 200))
+    controls = [
+        (label, (-300 + 40 * i, 90, -270 + 40 * i, 120))
+        for i, label in enumerate(
+            ["登录", "Brush", "Delete", "Square", "Close", "Circle", "account", "a@b.com", "Circle"]
+        )
+    ]
+    icons = projected_icons(controls, state)
+    hint = button_hints(icons, state)
+    assert "Brush(18,35)" in hint and "Square(45,35)" in hint
+    assert all(x not in hint for x in ("登录", "account", "Circle", "a@b.com"))
+
+
+@pytest.mark.parametrize("focus_ok", [True, False])
+def test_drag_focus_is_valid_only_on_verified_original_surface(scene, focus_ok):
+    scene.steps = [
+        {"kind": "drag", "point": [50, y], "end_point": [115, y], "target": "move"}
+        for y in (21, 66)
+    ]
+    scene.b.change = lambda b: setattr(b, "focus", 68)
+    surface = Mock(return_value=focus_ok)
+    scene.b.focus_on_surface = surface
+    result = batch(scene)
+    assert len(scene.b.presses) == (2 if focus_ok else 1)
+    assert ("completed=2/2" if focus_ok else "UNVERIFIED") in result[0].text
+    surface.assert_called_once_with([(-299, 63), (-169, 63)], 68)
+
+
+def test_missing_key_diagnostic_precedes_feedback_and_keeps_valid_frame(scene):
+    args = {"keys": None, "frame": scene.frame, "next_frame": "true"}
+    reply = tool("act", kind="key", **args)
+    assert "missing keys" in reply[0].text
+    with pytest.raises(Exception, match="missing keys"):
+        tool("gesture", action="key", modifiers=["ctrl"], **args)
+    assert not scene.b.typed and scene.frames.last_id == scene.frame

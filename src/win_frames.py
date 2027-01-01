@@ -14,6 +14,7 @@ from .pointer_guard import _appearance_matches, _Patch, pointer_identity
 from .safety import RiskLevel, SafetyPolicy
 from .skill import is_ref
 from .vision_frames import VisionFrames, check_window
+from .win_visual import button_hints, conflict, projected_icons, straight_lines
 
 _TILE = 32
 
@@ -51,7 +52,7 @@ class Evidence:
 
 class WindowsFrames(VisionFrames):
     def __init__(self, **options):
-        super().__init__(fingerprint=_tiles, **options)
+        super().__init__(fingerprint=_tiles, image_hint=straight_lines, **options)
         self.evidence = None
 
     def clear(self):
@@ -59,6 +60,7 @@ class WindowsFrames(VisionFrames):
         self.evidence = None
 
     def capture(self, backend, **options):
+        show_controls = options.pop("show_controls", True)
         full = not options.get("display") and options.get("region") is None
         focus = _focus(backend) if full else None
         info, data = super().capture(backend, **options)
@@ -77,6 +79,15 @@ class WindowsFrames(VisionFrames):
                 focus = field = None
         else:
             focus = None
+        if show_controls and not self._frame.display and hasattr(backend, "icon_controls"):
+            state = self._frame
+            if state.bounds[2] > state.size[0] * 1.2 or not full or options.get("grid"):
+                try:
+                    icons = projected_icons(backend.icon_controls(), state)
+                except (AttributeError, LookupError, ValueError, TypeError):
+                    icons = []
+                if hint := button_hints(icons, state):
+                    info += "\n" + hint
         self._guard(backend, self._frame.identity)
         self.evidence = Evidence(self._frame, full, focus, field)
         return info, data
@@ -91,7 +102,9 @@ class WindowsFrames(VisionFrames):
         source.guard(agent.backend, window, keyboard=keyboard)
         return source
 
-    def feedback(self, agent, source, window, message, *, delay=0.16, keyboard=False):
+    def feedback(
+        self, agent, source, window, message, *, delay=0.16, keyboard=False, auto=False, region=None
+    ):
         """Never turn a completed input into a retry if its feedback is unavailable."""
         b, state = agent.backend, source.state
         try:
@@ -111,19 +124,28 @@ class WindowsFrames(VisionFrames):
                     state = replace(state, identity=identity)
                     source = replace(source, state=state)
             source.guard(b, window, keyboard=keyboard)
+            if auto and keyboard and "verified by field readback" in message:
+                self.clear()
+                return message + " Local text verified. No image needed."
             b.check_access("image")
+            crop = region if auto and source.full and message.startswith("executed:") else None
             info, png = self.capture(
-                b, region=None if source.full else state.bounds, max_side=max(state.size)
+                b,
+                region=crop or (None if source.full else state.bounds),
+                max_side=min(832, max(state.size)) if crop else max(state.size),
+                show_controls=False,
             )
             fresh = self._current(b, self.last_id)
             source.guard(b, window, keyboard=keyboard)
             agent._wait(0)
-            if (state.bounds, state.size, state.identity) != (
-                fresh.bounds,
-                fresh.size,
-                fresh.identity,
+            if fresh.identity != state.identity or (
+                crop is not None and tuple(crop) != fresh.bounds
             ):
                 raise RuntimeError("Image area changed")
+            if crop is None and (state.bounds, state.size) != (fresh.bounds, fresh.size):
+                raise RuntimeError("Image scale changed")
+            if crop:
+                info += " Local result only. Coordinates now refer to this crop."
             return [
                 message + "\n" + info + " Inspect this new result directly.",
                 Image(data=png, format="png"),
@@ -271,6 +293,12 @@ class ImageActions:
             hits = [_hit(self.b, p) for p in points]
             labels = [_label(self.b, p) for p in points]
             _validate_label(step, labels, batch)
+            if step.kind == "click" and hasattr(self.b, "icon_controls"):
+                caption = self.b.action_caption(points[0]) or ""
+                if not caption or caption.casefold() not in step.target.casefold():
+                    icons = projected_icons(self.b.icon_controls(), source.state)
+                    if warning := conflict(points[0], step.target, caption, icons, source.state):
+                        raise RuntimeError(warning)
             plans.append(Planned(step, points, hits, labels))
         self.guard(cursor=True)
         return plans
@@ -326,7 +354,19 @@ class ImageActions:
             self.b.check_foreground()
 
         if getattr(self.b, "paced", False):
-            self.b.move_to(*start)
+            if kind == "drag":
+                # Approach with real pointer samples, so a new surface sees
+                # pointer entry and hover before the first button-down.
+                self.bridge.mouse.run(
+                    "move",
+                    points=[start],
+                    guard=fast_guard,
+                    wait=self.agent._wait,
+                    duration=min(0.48, max(0.12, dist(self.cursor, start) / 2200)),
+                )
+                self.agent._wait(0.08)
+            else:
+                self.b.move_to(*start)
             self.cursor = start
             self.verify(plan)
         if kind == "scroll":
@@ -335,9 +375,19 @@ class ImageActions:
             press()
             self.b.scroll(*start, plan.step.amount)
         elif kind != "move" or self.b.position() != start:
+            # Split long segments without changing either endpoint. The
+            # native sampler eases at waypoints, giving a long stroke a
+            # reliable middle sample and the same timing as a pointer path.
+            path = points
+            if kind == "drag" and dist(start, end) >= 80:
+                path = [
+                    start,
+                    tuple(round((a + b) / 2) for a, b in zip(start, end, strict=True)),
+                    end,
+                ]
             self.bridge.mouse.run(
                 kind,
-                points=points,
+                points=path,
                 wait=self.agent._wait,
                 guard=fast_guard,
                 before_press=press if kind != "move" else None,
@@ -350,16 +400,23 @@ class ImageActions:
             self.agent.pointer_guard.arm(self.b, end)
         elif self.agent.overlay:
             self.agent.overlay.ripple(*end)
-        if batch:
+        if batch or kind == "drag":
             self.agent._wait(0.26 if kind == "drag" else 0.16)
             self.source.guard(self.b, self.window)
-            # A checkbox may gain focus on click. Never adopt focus that
-            # moved to an unrelated field, dialog or application.
             actual = _focus(self.b)
             if actual != self.focus:
-                if kind != "click" or not actual or not self.b.focus_at_point(end, actual):
+                owned = actual and (
+                    (kind == "click" and self.b.focus_at_point(end, actual))
+                    or (
+                        kind == "drag"
+                        and hasattr(self.b, "focus_on_surface")
+                        and self.b.focus_on_surface(points, actual)
+                    )
+                )
+                if not owned:
                     raise RuntimeError("Focus left the intended control.")
                 self.focus = actual
+        if batch:
             self.b.check_batch_window()
             after, _ = self.capture([end])
             if all(at_press[k] == v for k, v in after.items()):
@@ -417,7 +474,29 @@ class ImageActions:
         finally:
             self.bridge.active = False
         if feedback or batch:
+            auto = feedback == "auto" or (batch and not feedback)
+            crop = None
+            if auto and self.completed == total and all(p.step.kind == "drag" for p in plans):
+                crop = drag_crop(self.source.state, [pt for plan in plans for pt in plan.points])
             return self.frames.feedback(
-                self.agent, self.source, self.window, result, delay=0.08 if batch else 0.18
+                self.agent,
+                self.source,
+                self.window,
+                result,
+                delay=0.08 if batch else 0.18,
+                auto=auto,
+                region=crop,
             )
         return result
+
+
+def drag_crop(state, points):
+    """Keep all drag endpoints and margin. Never promote a crop to a full frame."""
+    x, y, w, h = state.bounds
+    xs, ys = zip(*points, strict=True)
+    pad = max(48, round(max(w, h) * 0.035))
+    x0, y0 = max(x, min(xs) - pad), max(y, min(ys) - pad)
+    x1, y1 = min(x + w, max(xs) + pad + 1), min(y + h, max(ys) + pad + 1)
+    if (x1 - x0) * (y1 - y0) > w * h * 0.60:
+        return None
+    return x0, y0, x1 - x0, y1 - y0

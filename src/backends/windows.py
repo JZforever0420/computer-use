@@ -510,6 +510,56 @@ class WindowsBackend(PerceptionBackend, ExecutionBackend):
             raise RuntimeError("Control unavailable.")
         return (control.Name or "")[:240]
 
+    def icon_controls(self):
+        """Enumerate named controls without reading field values or changing live refs."""
+        self.check_foreground()
+        owner = self._foreground()
+        self.check_access("read", owner)
+        deadline = time.monotonic() + 0.38
+        stack = [(self._auto.ControlFromHandle(owner), 0)]
+        result = []
+        examined = 0
+        while stack and examined < 650 and len(result) < 160 and time.monotonic() < deadline:
+            c, depth = stack.pop()
+            examined += 1
+            try:
+                if c.IsOffscreen:
+                    continue
+                role = c.ControlTypeName
+                if (
+                    role
+                    in (
+                        "ButtonControl",
+                        "RadioButtonControl",
+                        "CheckBoxControl",
+                        "SplitButtonControl",
+                        "MenuItemControl",
+                        "TabItemControl",
+                        "ListItemControl",
+                    )
+                    and c.IsEnabled
+                    and not c.IsPassword
+                ):
+                    name = (c.Name or "").strip()
+                    if name and len(name) <= 32:
+                        r = c.BoundingRectangle
+                        result.append(
+                            (name, (int(r.left), int(r.top), int(r.right), int(r.bottom)))
+                        )
+                if depth < 18 and role not in (
+                    "TextControl",
+                    "EditControl",
+                    "ButtonControl",
+                    "ListItemControl",
+                ):
+                    stack.extend((child, depth + 1) for child in reversed(c.GetChildren()[:180]))
+            except (COMError, OSError, AttributeError, ValueError, TypeError, LookupError):
+                continue
+        self.check_foreground()
+        if owner != self._foreground():
+            raise RuntimeError("Window changed while locating controls.")
+        return result
+
     def action_caption(self, point):
         """Report the actual toolbar/control hit, never an editor's text or value."""
         self.check_foreground()
@@ -528,6 +578,44 @@ class WindowsBackend(PerceptionBackend, ExecutionBackend):
         }:
             return " ".join((control.Name or "").split())[:70]
         return ""
+
+    def focus_on_surface(self, points, expected):
+        """Allow focus acquired by the same non-editable surface on a drag."""
+        self.check_foreground()
+        c = self._auto.GetFocusedControl()
+        if (
+            not c
+            or c.IsPassword
+            or not c.HasKeyboardFocus
+            or c.IsOffscreen
+            or c.ControlTypeName
+            not in {
+                "PaneControl",
+                "CustomControl",
+                "DocumentControl",
+                "GroupControl",
+                "ImageControl",
+            }
+        ):
+            return False
+        rect = c.BoundingRectangle
+        rid = tuple(c.GetRuntimeId() or ())
+        if not rid or expected != self.focus_token():
+            return False
+        for x, y in points:
+            if not (rect.left <= x < rect.right and rect.top <= y < rect.bottom):
+                return False
+            hit = self._auto.ControlFromPoint(x, y)
+            for _ in range(5):
+                if not hit or hit.IsPassword or hit.ControlTypeName == "EditControl":
+                    return False
+                if tuple(hit.GetRuntimeId() or ()) == rid:
+                    break
+                hit = hit.GetParentControl()
+            else:
+                return False
+        self.check_foreground()
+        return expected == self.focus_token()
 
     def focus_at_point(self, point, expected):
         control = self._auto.GetFocusedControl()
