@@ -74,7 +74,8 @@ class _WindowBinding:
     app: object
     window: object
     pid: int
-    title: str | None = None
+    bundle_id: str
+    title: str | None
 
 
 @dataclass(frozen=True, repr=False)
@@ -98,12 +99,15 @@ class MacOSBackend(PerceptionBackend, ExecutionBackend):
         self._ids = itertools.count(1)
         self._window = None
         self._binding = None
+        # A failed switch blocks input without forgetting the last verified document.
+        self._last_binding: _WindowBinding | None = None
         self._observed_focus = None
         self._field_sizes: dict[str, int] = {}
         self._selections: dict[str, tuple[int, int]] = {}
         self._elements: dict[str, tuple[object, str, str]] = {}
         self.stop_check = None
         self.paced = True
+        self._interrupted_input = None
 
     @cached_property
     def _gui(self):
@@ -306,9 +310,7 @@ class MacOSBackend(PerceptionBackend, ExecutionBackend):
             self._binding is _SWITCH_PENDING
             or self._binding.window != window
             or not self._window_available(window, self._binding.pid)
-            or (self._binding.title is not None and self._attr(
-                window, self._as.kAXTitleAttribute, strict=True
-            ) != self._binding.title)
+            or self._attr(window, self._as.kAXTitleAttribute, strict=True) != self._binding.title
             or not self._focus_in_window(self.focus_token(), window)
         ):
             raise WindowBindingLost(
@@ -338,23 +340,36 @@ class MacOSBackend(PerceptionBackend, ExecutionBackend):
             )
         )
 
-    def _select_running_window(self, bundle_id, title):
+    def _select_running_window(self, bundle_id, title, *, original=None):
         from AppKit import NSRunningApplication
 
         api = self._as
         apps = NSRunningApplication.runningApplicationsWithBundleIdentifier_(bundle_id)
         if len(apps) != 1 or apps[0].isTerminated():
+            if original:
+                raise TargetUnavailable("Original application unavailable. No replacement launched.")
             raise TargetUnavailable("Expected one running application with this bundle ID.")
         running = apps[0]
         pid = running.processIdentifier()
         if pid <= 0 or running.bundleIdentifier() != bundle_id:
             raise TargetUnavailable("Cannot verify the running application.")
         app = api.AXUIElementCreateApplication(pid)
+        if original and (pid != original.pid or app != original.app):
+            raise TargetUnavailable("Original application process changed. No replacement selected.")
         windows = self._attr(app, api.kAXWindowsAttribute, strict=True) or []
         matches = [
-            w for w in windows if self._attr(w, api.kAXRoleAttribute, strict=True) == "AXWindow"
+            w for w in windows if (original is None or w == original.window)
+            and self._attr(w, api.kAXRoleAttribute, strict=True) == "AXWindow"
             and (not title or self._attr(w, api.kAXTitleAttribute, strict=True) == title)
         ]
+        if original and (
+            len(matches) != 1
+            or self._attr(matches[0], api.kAXTitleAttribute, strict=True) != original.title
+        ):
+            raise TargetUnavailable(
+                "Original window closed or renamed. No replacement selected. "
+                "Confirm the intended document before selecting a new target."
+            )
         if len(matches) != 1:
             raise TargetUnavailable("Need one matching window. Specify its exact full title.")
         window = matches[0]
@@ -402,20 +417,25 @@ class MacOSBackend(PerceptionBackend, ExecutionBackend):
         if self._binding is not _SWITCH_PENDING:
             self.begin_switch()
         if bundle_id == "" and not title and not launch:
-            self._binding = None
+            self._binding = self._last_binding = None
             return "Released the selected window. Observe again before input."
         if not bundle_id.strip() or (title and not title.strip()):
             raise TargetUnavailable("Provide a bundle ID and, optionally, a full window title.")
         if not self._as.AXIsProcessTrusted():
             raise PermissionError(_AX_DENIED)
         api = self._as
+        # Re-selecting the same app and title (or omitting the title) resumes
+        # the exact AX window. A replacement with the same name is a new target.
+        original = self._last_binding
+        if original and (bundle_id != original.bundle_id or (title and title != original.title)):
+            original = None
         launched = None
-        if launch:
+        if launch and original is None:
             from .mac_launch import launch_if_needed
 
             launched = launch_if_needed(bundle_id, self._pause)
         if launched is None:
-            running, app, window = self._select_running_window(bundle_id, title)
+            running, app, window = self._select_running_window(bundle_id, title, original=original)
         else:
             running, app, window = self._await_launched_window(bundle_id, title, launched)
         expected = self._attr(window, api.kAXTitleAttribute, strict=True)
@@ -423,7 +443,7 @@ class MacOSBackend(PerceptionBackend, ExecutionBackend):
             raise TargetUnavailable("Window title changed before activation.")
         # Approval, app startup and AX enumeration can all take time.
         # Recheck the actual process and window, even with a matching title.
-        current, _, selected = self._select_running_window(bundle_id, title)
+        current, _, selected = self._select_running_window(bundle_id, title, original=original)
         if (
             current.processIdentifier() != running.processIdentifier() or selected != window
             or self._attr(window, api.kAXTitleAttribute, strict=True) != expected
@@ -463,11 +483,14 @@ class MacOSBackend(PerceptionBackend, ExecutionBackend):
                     detail = f" Focused text field empty={size == 0}."
             if (
                 self._front_window(app) != window
+                or self._attr(window, api.kAXTitleAttribute, strict=True) != expected
                 or self._attr(app, api.kAXFocusedUIElementAttribute, strict=True) != field
             ):
                 break
             self._check_stop()
-            self._binding = _WindowBinding(app, window, running.processIdentifier(), expected)
+            self._binding = self._last_binding = _WindowBinding(
+                app, window, running.processIdentifier(), bundle_id, expected
+            )
             self._window = window
             prefix = "Launched. " if launched is not None else ""
             return f"{prefix}Active window {bundle_id} / {expected!r}.{detail} Observe to verify focus."
@@ -717,6 +740,21 @@ class MacOSBackend(PerceptionBackend, ExecutionBackend):
             "hit": _AXRef(self._hit(point)),
         }
 
+    def point_labels(self, point):
+        """Check the hit and its native ancestors, including an enclosing button."""
+        hit = self._hit(point)
+        labels = []
+        for _ in range(12):
+            if hit is None or hit == self._window:
+                break
+            role = self._attr(hit, self._as.kAXRoleAttribute, strict=True)
+            if self._secure(hit) or not self._enabled(hit):
+                raise TargetUnavailable("Protected or disabled image target.")
+            if role in _INTERACTIVE or role == "AXStaticText":
+                labels.append(self._label(hit, role))
+            hit = self._attr(hit, self._as.kAXParentAttribute, strict=True)
+        return tuple(labels)
+
     def control_point(self, element_id, point):
         control = self._element(element_id)
         x, y, w, h = self._bounds(control)
@@ -802,13 +840,125 @@ class MacOSBackend(PerceptionBackend, ExecutionBackend):
         value = self._attr(control, self._as.kAXValueAttribute)
         return value if isinstance(value, str) and len(value) <= 8192 else None
 
-    def _readback(self, control, text, before, replace):
+    @staticmethod
+    def _selection_sides(before, selection):
+        """Split at AX's UTF-16 offsets, before doing any newline normalization."""
+        if before is None or selection is None:
+            return None
+        start, length = selection
+        end = start + length
+        try:
+            raw = before.encode("utf-16-le")
+            if 0 <= start <= end <= len(raw) // 2:
+                return raw[:2 * start].decode("utf-16-le"), raw[2 * end:].decode("utf-16-le")
+        except UnicodeError:
+            pass  # A range bisecting a surrogate pair is not a usable selection.
+        raise TargetUnavailable("Invalid text selection. Observe the insertion point again.")
+
+    class _InterruptedInput:
+        """Short-lived, local comparison data. Keep neither the draft nor the request."""
+
+        def __init__(self, window, control, before, sides, text):
+            from hashlib import blake2s
+            from secrets import token_bytes
+
+            self.expires = time.monotonic() + 120
+            self.window, self.control = window, control
+            self._seed = blake2s(key=token_bytes(32))
+            left, right = sides
+            self.start, self.tail = len(left), len(right)
+            self.surroundings = self.digest(left + right)
+            self.original = self.digest(before)
+            self.request = self.digest(text)
+            self.total = len(text)
+            # AX readback itself is capped at 8192 characters. Hash in linear time.
+            self.prefixes = []
+            running = self._seed.copy()
+            for char in text[:8192]:
+                running.update(char.encode())
+                self.prefixes.append(running.digest())
+
+        def digest(self, value):
+            current = self._seed.copy()
+            current.update(value.encode())
+            return current.digest()
+
+        def confirmed(self, value, caret):
+            if value is None or caret is None or self.digest(value) == self.original:
+                return None
+            end = len(value) - self.tail
+            if end <= self.start or caret != (len(value[:end].encode("utf-16-le")) // 2, 0):
+                return None
+            if self.digest(value[:self.start] + value[end:]) != self.surroundings:
+                return None
+            inserted = normalize_lines(value[self.start:end])
+            count = len(inserted)
+            if count <= len(self.prefixes) and self.digest(inserted) == self.prefixes[count - 1]:
+                return count
+            return None
+
+    def _active_interruption(self):
+        pending = self._interrupted_input
+        if pending is not None and time.monotonic() >= pending.expires:
+            self._interrupted_input = None
+            return None
+        return pending
+
+    def recovery_hint(self) -> str:
+        """Only report an edit on the original, currently focused AX field and window."""
+        pending = self._active_interruption()
+        if pending is None:
+            return ""
+        control = pending.control
+
+        def same_target():
+            return (
+                self._focused_window() == pending.window
+                and self.focus_token() == control
+                and self._attr(control, self._as.kAXWindowAttribute) == pending.window
+                and self._focus_in_window(control, pending.window)
+                and self._attr(control, self._as.kAXRoleAttribute) in _TEXT
+                and self._enabled(control) and not self._secure(control)
+            )
+
+        try:
+            if not same_target():
+                return ""
+            caret = self._selection(control)
+            value = self._field_text(control)
+            stable = caret == self._selection(control)
+            if not same_target() or self._active_interruption() is not pending:
+                return ""
+            count = pending.confirmed(value, caret) if stable else None
+        except (RuntimeError, OSError, self._objc_error, LookupError, ValueError, TypeError):
+            return ""  # A defunct or inaccessible AX handle cannot establish identity.
+        if count is None:
+            return "READBACK: unconfirmed. Inspect the field and caret. Do not replay."
+        if count == pending.total:
+            return f"READBACK: all {count}/{count} Unicode code points confirmed. Do not retype."
+        return (
+            f"READBACK: confirmed prefix {count}/{pending.total} Unicode code points. "
+            "Do not replay. Verify the remaining suffix before typing."
+        )
+
+    def _readback(self, control, text, before, replace, *, sides=None):
         for delay in (0.03, 0.08, 0.16):
             self._pause(delay)
             self.check_foreground()
             after = self._field_text(control)
-            if matches_edit(before, after, text, replace):
-                return "verified by field readback"
+            if not matches_edit(before, after, text, replace):
+                continue
+            if sides is not None:
+                left, right = sides
+                end = len(after) - len(right)
+                if (
+                    end <= len(left) or not after.startswith(left) or not after.endswith(right)
+                    or normalize_lines(after[len(left):end]) != text
+                    or self.focus_token() != control
+                    or self._selection(control) != (len(after[:end].encode("utf-16-le")) // 2, 0)
+                ):
+                    continue
+            return "verified by field readback"
         # Replacement needs only the final value. Insertion also needs a baseline.
         if after is None or (not replace and before is None):
             return "input sent, readback unconfirmed. Inspect the field. Do not replay."
@@ -832,14 +982,27 @@ class MacOSBackend(PerceptionBackend, ExecutionBackend):
         text = normalize_lines(text)
         if not text:
             raise TargetUnavailable("Empty input. Selection left unchanged.")
+        self.check_foreground()
+        window = self._window
+        pending = self._active_interruption()
+        same_field = pending is not None and pending.window == window and pending.control == control
+        if same_field and pending.digest(text) == pending.request:
+            raise RuntimeError("Previous input may already be present. Read the field. Do not replay.")
         before = self._field_text(control)
         expected = self._selections.get(element_id)
         if expected is None:
             expected = self._selection(control)
+        sides = self._selection_sides(before, expected)
+        recoverable = (
+            sides is not None
+            and self._attr(control, self._as.kAXWindowAttribute) == window
+            and self._focus_in_window(control, window)
+        )
         selected = self._as.kAXSelectedTextAttribute
         native = self._writable(control, selected)
         steps = typing_steps(text, paced=self.paced, native=native)
         completed = 0
+        dispatching = False
         try:
             for delay, chunk in steps:
                 self._pause(delay)
@@ -850,29 +1013,42 @@ class MacOSBackend(PerceptionBackend, ExecutionBackend):
                     raise TargetUnavailable("Field unavailable or protected. Input blocked.")
                 if expected is not None and self._selection(control) != expected:
                     raise TargetUnavailable("Text selection changed. Inspect the insertion point.")
+                dispatching = True
                 if native:
                     self._write(control, selected, chunk)
                 else:
                     self._post_text(control, chunk)
                 completed += 1
+                dispatching = False
                 if expected is not None:
                     expected = (expected[0] + len(chunk.encode("utf-16-le")) // 2, 0)
                 if not native and not self.paced:
                     # Count both posted events before this interruptible pause.
                     self._pause(0.01)
-            feedback = self._readback(control, text, before, False)
+            feedback = self._readback(control, text, before, False, sides=sides)
+            if same_field:
+                self._interrupted_input = None
             method = "AX" if native else "Quartz"
             unit = "step" if completed == 1 else "steps"
             return f"{feedback} ({method}, {completed} input {unit})"
         except (RuntimeError, OSError, self._objc_error) as exc:
-            if not completed:
+            # AX can accept an edit even if the first write times out.
+            if not completed and (
+                not dispatching or isinstance(exc, (TargetUnavailable, InterruptedError))
+            ):
                 raise
+            if recoverable:
+                self._interrupted_input = self._InterruptedInput(window, control, before, sides, text)
+            # Native exception details can contain the argument passed to the editor.
+            reason = "AX operation failed." if isinstance(exc, self._objc_error) else str(exc)
+            if not completed:
+                raise RuntimeError(f"First input outcome unknown. Do not replay. {reason}") from exc
             # TargetUnavailable means "nothing executed" to Agent.perform.
             # Never suggest replaying a prefix that has already been sent.
             failure = InterruptedError if isinstance(exc, InterruptedError) else RuntimeError
             raise failure(
                 f"Sent {completed}/{len(steps)} input steps. Inspect before continuing. "
-                f"Do not replay. {exc}"
+                f"Do not replay. {reason}"
             ) from exc
 
     def _post_text(self, control, chunk):
