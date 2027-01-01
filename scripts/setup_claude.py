@@ -25,7 +25,7 @@ ENTRY = {
 async def check_stdio(entry):
     params = StdioServerParameters(**entry, cwd=tempfile.gettempdir())
     async with (
-        asyncio.timeout(45),
+        asyncio.timeout(90 if sys.platform == "darwin" else 45),
         stdio_client(params) as (read, write),
         ClientSession(read, write) as session,
     ):
@@ -36,6 +36,8 @@ async def check_stdio(entry):
             raise RuntimeError("MCP did not advertise the installed Skill")
         tools = {tool.name: tool for tool in (await session.list_tools()).tools}
         expected = {"observe", "act"}
+        if sys.platform == "darwin":
+            expected.update({"request_access", "vision"})
         if sys.platform == "win32":
             expected.update(
                 {
@@ -55,16 +57,62 @@ async def check_stdio(entry):
         fields = tools["act"].inputSchema["properties"]
         if not {"kind", "target", "check"} <= fields.keys():
             raise RuntimeError("Unexpected action schema")
-        result = await session.call_tool("observe", {"mode": "tree", "limit": 1})
-        if result.isError:
-            raise RuntimeError("MCP observe failed")
+        if sys.platform == "darwin":
+            status = await session.call_tool("request_access", {})
+            keys = {"accessibility", "screen_recording", "input_monitoring"}
+            if status.isError or not keys <= (status.structuredContent or {}).keys():
+                raise RuntimeError("MCP permission preflight failed")
+            print("Installer host permissions (Claude may differ):", status.structuredContent)
+            # Claude may have access even when the installer does not. Never
+            # require granting a terminal access just to register the server.
+            if status.structuredContent["accessibility"]:
+                await check_tree(session)
+        else:
+            await check_tree(session)
         result = await session.call_tool("act", {"kind": "wait", "seconds": 0.1})
         if result.isError or not result.content[0].text.startswith("executed: wait"):
             raise RuntimeError("MCP wait failed. Check the stop file and the input permissions.")
-    print("Verified Skill, stdio handshake, observe and act(wait).")
+    print("Verified Skill, stdio handshake, tool list and act(wait).")
 
 
-def register(path: Path, entry: dict) -> Path | None:
+async def check_tree(session):
+    result = await session.call_tool("observe", {"mode": "tree", "limit": 1})
+    if result.isError or not result.content[0].text.startswith("tree "):
+        raise RuntimeError("MCP observe failed")
+    print("Verified read-only control tree.")
+
+
+def default_config() -> Path:
+    if sys.platform == "darwin":
+        base = Path.home() / "Library" / "Application Support"
+    elif sys.platform == "win32":
+        base = Path(os.environ["LOCALAPPDATA"])
+    else:
+        raise RuntimeError("Use --config to specify the Claude profile path.")
+    return base / "Claude-3p" / "claude_desktop_config.json"
+
+
+def skill_target() -> Path:
+    return Path.home() / ".claude" / "skills" / "computer-use" / "SKILL.md"
+
+
+def install_skill(path: Path, source: Path, *, check_only: bool = False):
+    """Install a personal skill only when requested. Never replace an unrelated file."""
+    body = source.read_bytes()
+    if path.is_symlink() or path.parent.is_symlink():
+        raise ValueError(f"Refusing to replace a linked skill: {path}")
+    if path.exists():
+        if path.read_bytes() != body:
+            raise ValueError(f"A different computer-use Skill exists at {path}. No changes made.")
+        return
+    if not check_only:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with path.open("xb") as fh:
+            fh.write(body)
+        print("Installed personal Skill:", path)
+
+
+def register(path: Path, entry: dict, *, previous: dict | None = None) -> Path | None:
     original = path.read_bytes() if path.is_file() else None
     config = json.loads(original.decode("utf-8-sig")) if original is not None else {}
     servers = config.setdefault("mcpServers", {})
@@ -80,7 +128,10 @@ def register(path: Path, entry: dict) -> Path | None:
         return None
     for name in migrate:
         del servers[name]
-    if SERVER_NAME in servers and servers[SERVER_NAME] != entry:
+    if (
+        SERVER_NAME in servers and servers[SERVER_NAME] != entry
+        and (previous is None or servers[SERVER_NAME] != previous)
+    ):
         raise ValueError(f"An unrelated {SERVER_NAME} entry already exists. No changes made.")
     servers[SERVER_NAME] = entry
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -111,6 +162,10 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--no-register", action="store_true")
     parser.add_argument("--config", type=Path)
+    parser.add_argument("--mac-app", action="store_true",
+                        help="Run in a dedicated macOS app with its own privacy permissions.")
+    parser.add_argument("--install-skill", action="store_true",
+                        help="Also install computer-use for local Claude Code sessions.")
     args = parser.parse_args()
     # The fallback model is part of the wheel. Fail before touching Claude
     # if the installed native libraries or weights are incomplete.
@@ -124,13 +179,23 @@ def main():
     if not rapid.read(sample):
         raise RuntimeError("Installed RapidOCR model failed the local test")
     print("Verified bundled RapidOCR. Default:", type(OcrLocator()._get_engine()).__name__)
-    asyncio.run(check_stdio(ENTRY))
+    entry = ENTRY
+    if args.mac_app:
+        from scripts.build_macos_app import build
+
+        entry = build()
+    asyncio.run(check_stdio(entry))
     if not args.no_register:
-        path = (
-            args.config
-            or Path(os.environ["LOCALAPPDATA"]) / "Claude-3p" / "claude_desktop_config.json"
-        )
-        register(path, ENTRY)
+        from src.skill import SKILL_PATH
+
+        path = args.config or default_config()
+        if sys.platform == "darwin" and args.config is None and not path.is_file():
+            raise FileNotFoundError(f"Open Claude in third-party mode first, then quit: {path}")
+        if args.install_skill:
+            install_skill(skill_target(), SKILL_PATH, check_only=True)
+        register(path, entry, previous=ENTRY if args.mac_app else None)
+        if args.install_skill:
+            install_skill(skill_target(), SKILL_PATH)
 
 
 if __name__ == "__main__":
