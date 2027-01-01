@@ -62,6 +62,18 @@ _AX_DENIED = (
     "Accessibility permission not granted. Enable it for the host process in "
     "System Settings > Privacy & Security > Accessibility, then retry."
 )
+_SWITCH_PENDING = object()
+
+
+class WindowBindingLost(RuntimeError):
+    """A window can lose focus after dispatch. Never imply the action can be replayed."""
+
+
+@dataclass(frozen=True, repr=False)
+class _WindowBinding:
+    app: object
+    window: object
+    pid: int
 
 
 @dataclass(frozen=True, repr=False)
@@ -84,6 +96,7 @@ class MacOSBackend(PerceptionBackend, ExecutionBackend):
         self._root = services.AXUIElementCreateSystemWide()
         self._ids = itertools.count(1)
         self._window = None
+        self._binding = None
         self._elements: dict[str, tuple[object, str, str]] = {}
         self.stop_check = None
         self.paced = True
@@ -117,10 +130,14 @@ class MacOSBackend(PerceptionBackend, ExecutionBackend):
 
     # ---- AX helpers -------------------------------------------------
 
-    def _attr(self, element, name: str):
+    def _attr(self, element, name: str, *, strict=False):
         err, value = self._as.AXUIElementCopyAttributeValue(element, name, None)
         if err == self._as.kAXErrorAPIDisabled:
             raise PermissionError(_AX_DENIED)
+        if strict and err and err not in (
+            self._as.kAXErrorAttributeUnsupported, self._as.kAXErrorNoValue
+        ):
+            raise WindowBindingLost("Window check failed. Inspect the target before continuing.")
         return value if err == 0 else None
 
     def _bounds(self, element) -> tuple[int, int, int, int]:
@@ -211,7 +228,7 @@ class MacOSBackend(PerceptionBackend, ExecutionBackend):
             self.check_foreground()
         return elements
 
-    def _focused_app(self):
+    def _focused_app(self, candidate=None):
         if not self._as.AXIsProcessTrusted():
             raise PermissionError(_AX_DENIED)
         err, app = self._as.AXUIElementCopyAttributeValue(
@@ -223,6 +240,15 @@ class MacOSBackend(PerceptionBackend, ExecutionBackend):
             return app if not err else None
         # macOS can return kAXErrorCannotComplete for the system-wide AX
         # root even while the frontmost app's accessibility server is working.
+        # NSWorkspace can still name the previous app after AXFrontmost changed
+        # in a stdio server without an AppKit event loop. Query the exact running
+        # app directly; never assume a selected window is still in the foreground.
+        if candidate is None and isinstance(self._binding, _WindowBinding):
+            candidate = self._binding.app
+        if candidate is not None:
+            if self._attr(candidate, self._as.kAXFrontmostAttribute, strict=True):
+                return candidate
+            return None
         from AppKit import NSWorkspace
 
         workspace = NSWorkspace.sharedWorkspace()
@@ -232,20 +258,150 @@ class MacOSBackend(PerceptionBackend, ExecutionBackend):
         pid = current.processIdentifier()
         app = self._as.AXUIElementCreateApplication(pid)
         current = workspace.frontmostApplication()
-        if current is None or current.processIdentifier() != pid:
+        if (
+            current is None or current.processIdentifier() != pid
+            or not self._attr(app, self._as.kAXFrontmostAttribute, strict=True)
+        ):
             raise RuntimeError("Frontmost application changed. Observe again.")
         return app
 
-    def _focused_window(self):
-        app = self._focused_app()
+    def _front_window(self, candidate=None):
+        app = self._focused_app(candidate)
         return self._attr(app, self._as.kAXFocusedWindowAttribute) if app else None
+
+    def _focused_window(self):
+        window = self._front_window()
+        if self._binding is None:
+            return window
+        if (
+            self._binding is _SWITCH_PENDING
+            or self._binding.window != window
+            or not self._window_available(window, self._binding.pid)
+            or not self._focus_in_window(self.focus_token(), window)
+        ):
+            raise WindowBindingLost(
+                "Selected application window is not in front. Inspect before retrying. "
+                "Verify the intended window with switch_app before continuing."
+            )
+        return window
+
+    def _focus_in_window(self, field, window):
+        if field is None or field == window:
+            return True
+        for name in (self._as.kAXWindowAttribute, self._as.kAXTopLevelUIElementAttribute):
+            owner = self._attr(field, name, strict=True)
+            if owner is not None and owner != window:
+                return False
+        return True
+
+    def _window_available(self, window, pid):
+        api = self._as
+        return (
+            api.AXUIElementGetPid(window, None) == (0, pid)
+            and not self._attr(window, api.kAXMinimizedAttribute, strict=True)
+            and not self._attr(window, api.kAXModalAttribute, strict=True)
+            and not any(
+                self._attr(child, api.kAXRoleAttribute, strict=True) == "AXSheet"
+                for child in self._attr(window, api.kAXChildrenAttribute, strict=True) or []
+            )
+        )
+
+    def _select_running_window(self, bundle_id, title):
+        from AppKit import NSRunningApplication
+
+        api = self._as
+        apps = NSRunningApplication.runningApplicationsWithBundleIdentifier_(bundle_id)
+        if len(apps) != 1 or apps[0].isTerminated():
+            raise TargetUnavailable("Expected one running application with this bundle ID.")
+        running = apps[0]
+        pid = running.processIdentifier()
+        if pid <= 0 or running.bundleIdentifier() != bundle_id:
+            raise TargetUnavailable("Cannot verify the running application.")
+        app = api.AXUIElementCreateApplication(pid)
+        windows = self._attr(app, api.kAXWindowsAttribute, strict=True) or []
+        matches = [
+            w for w in windows if self._attr(w, api.kAXRoleAttribute, strict=True) == "AXWindow"
+            and (not title or self._attr(w, api.kAXTitleAttribute, strict=True) == title)
+        ]
+        if len(matches) != 1:
+            raise TargetUnavailable("Need one matching window. Specify its exact full title.")
+        window = matches[0]
+        if not self._window_available(window, pid):
+            raise TargetUnavailable("Window unavailable, minimized or blocked by a dialog.")
+        return running, app, window
+
+    def begin_switch(self):
+        """Block stale targets even if arming the stop listener fails."""
+        self._window = None
+        self._elements.clear()
+        self._binding = _SWITCH_PENDING
+
+    def switch_app(self, bundle_id: str, title: str = "") -> str:
+        """Activate an existing AX window, never launch an app or synthesize Cmd+Tab."""
+        self._check_stop()
+        if self._binding is not _SWITCH_PENDING:
+            self.begin_switch()
+        if bundle_id == "" and not title:
+            self._binding = None
+            return "Released the selected window. Observe again before input."
+        if not bundle_id.strip() or (title and not title.strip()):
+            raise TargetUnavailable("Provide a bundle ID and, optionally, a full window title.")
+        if not self._as.AXIsProcessTrusted():
+            raise PermissionError(_AX_DENIED)
+        api = self._as
+        running, app, window = self._select_running_window(bundle_id, title)
+        expected = self._attr(window, api.kAXTitleAttribute, strict=True)
+        if title and title != expected:
+            raise TargetUnavailable("Window title changed before activation.")
+        self._check_stop()
+        if self._attr(app, api.kAXFocusedWindowAttribute) != window:
+            if api.AXUIElementPerformAction(window, api.kAXRaiseAction):
+                raise TargetUnavailable("Cannot raise the selected window.")
+        self._check_stop()
+        if self._front_window(app) != window:
+            if api.AXUIElementSetAttributeValue(app, api.kAXFrontmostAttribute, True):
+                raise TargetUnavailable("Cannot bring the selected app to the foreground.")
+        # UI activation is asynchronous. Only read back after requesting it once.
+        for delay in (0, .04, .08, .12, .16, .25, .35):
+            self._pause(delay)
+            if running.isTerminated() or self._attr(window, api.kAXTitleAttribute) != expected:
+                break
+            if self._front_window(app) != window:
+                continue
+            if not self._window_available(window, running.processIdentifier()):
+                break
+            field = self._attr(app, api.kAXFocusedUIElementAttribute, strict=True)
+            if not self._focus_in_window(field, window):
+                break
+            detail = ""
+            if (
+                field is not None and self._attr(field, api.kAXWindowAttribute) == window
+                and self._attr(field, api.kAXRoleAttribute) in _TEXT and not self._secure(field)
+            ):
+                # AXTextArea contents can be large or private. Only report emptiness.
+                size = self._attr(field, api.kAXNumberOfCharactersAttribute)
+                if isinstance(size, int) and size >= 0:
+                    detail = f" Focused text field empty={size == 0}."
+            if (
+                self._front_window(app) != window
+                or self._attr(app, api.kAXFocusedUIElementAttribute, strict=True) != field
+            ):
+                break
+            self._check_stop()
+            self._binding = _WindowBinding(app, window, running.processIdentifier())
+            self._window = window
+            return f"Active window {bundle_id} / {expected!r}.{detail} Observe to verify focus."
+        raise TargetUnavailable("Could not verify the foreground window. No input sent.")
 
     def focus_token(self):
         app = self._focused_app()
         return self._attr(app, self._as.kAXFocusedUIElementAttribute) if app else None
 
     def window_matches(self, label: str) -> bool:
-        window = self._focused_window()
+        try:
+            window = self._focused_window()
+        except WindowBindingLost:
+            return False
         return bool(
             window
             and label.casefold()
@@ -575,7 +731,8 @@ class MacOSBackend(PerceptionBackend, ExecutionBackend):
                 completed += 1
             feedback = self._readback(control, text, before, False)
             method = "AX" if native else "Quartz"
-            return f"{feedback} ({method}, {completed} input steps)"
+            unit = "step" if completed == 1 else "steps"
+            return f"{feedback} ({method}, {completed} input {unit})"
         except (RuntimeError, OSError, self._objc_error) as exc:
             if not completed:
                 raise
