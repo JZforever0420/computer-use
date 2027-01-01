@@ -5,8 +5,12 @@ from __future__ import annotations
 from typing import Literal
 
 from mcp.server.fastmcp import Image
+from pydantic import StrictBool
 
+from .backends.macos import WindowBindingLost
 from .execution import TargetUnavailable
+from .models import Observation
+from .perception import compact_tree, merge_button_labels
 from .vision_frames import VisionFrames
 
 Permission = Literal["accessibility", "screen_recording", "input_monitoring"]
@@ -31,15 +35,63 @@ def _prompt(permission: Permission):
         raise ValueError("Unknown macOS permission")
 
 
+def bind_action(backend, action, snapshot, *, legacy=False):
+    """Resolve implicit input and legacy calls against the current observation, too."""
+    if action.kind == "type":
+        fields = [
+            el for el in snapshot.elements if el.enabled and el.focused
+            and el.role in {"AXTextField", "AXTextArea", "AXComboBox"}
+        ]
+        if len(fields) != 1 or action.element_id not in (None, fields[0].id):
+            raise TargetUnavailable("Need one current, focused input field. No text sent.")
+        return action.model_copy(update={"element_id": fields[0].id})
+    if action.kind == "key" and hasattr(backend, "require_key_focus"):
+        backend.require_key_focus()
+    if legacy and action.kind in {"click", "move", "scroll"}:
+        hits = [e for e in snapshot.elements if e.enabled and e.id == action.element_id]
+        if len(hits) == 1:
+            x, y, w, h = hits[0].bounds
+            if min(w, h) > 0 and (x + w // 2, y + h // 2) == (action.x, action.y):
+                return action
+        matches = [t for t in snapshot.targets if t.center == (action.x, action.y)
+                   and t.label == action.target and not action.element_id]
+        if len(matches) != 1:
+            raise TargetUnavailable("Unverified coordinates. Choose a fresh observed target.")
+    return action
+
+
+def refresh_controls(agent, window):
+    """One read-only refresh. Never follow focus into a different window or echo values."""
+    backend = agent.backend
+    if window.strip() and not backend.window_matches(window.strip()):
+        raise TargetUnavailable("Different window.")
+    elements = merge_button_labels(backend.snapshot(same_window=True))
+    agent._wait(0)
+    if window.strip() and not backend.window_matches(window.strip()):
+        raise TargetUnavailable("Window changed during refresh.")
+    candidates = [el for el in elements if el.actions or el.focused]
+    candidates.sort(key=lambda e: (not e.focused, not e.enabled))
+    # Assess risk with complete labels, including text beyond the display limit.
+    current = [el.model_copy(update={"value": ""}) for el in candidates[:12]]
+    shown = [
+        el.model_copy(update={"name": " ".join(el.name.split())[:80]}) for el in current
+    ]
+    return Observation(elements=current, truncated=len(candidates) > 12), compact_tree(
+        shown, positions=True
+    )
+
+
 def register(mcp, get_agent, reset_snapshot, config, *, arm=None, disarm=None):
     frames = VisionFrames()
 
     @mcp.tool()
-    def switch_app(bundle_id: str, title: str = "") -> str:
-        """切换到 Mac 上已经打开的应用窗口。例如文本编辑 TextEdit 的 bundle_id
-        为 com.apple.TextEdit。Activate one running app by exact macOS bundle ID.
-        Use the exact full title if known or if there is more than one window.
-        Does not launch, type, or capture the screen. Observe again before input.
+    def switch_app(bundle_id: str, title: str = "", launch: StrictBool = False) -> str:
+        """打开、启动或切换 Mac 应用。Open an installed Mac app by exact bundle ID.
+        To open TextEdit from a cold start use bundle_id="com.apple.TextEdit", launch=true.
+        Only set launch=true when asked to open the app. Reuse a running instance.
+        Default is switch only. Omit title for a new window with an unknown name.
+        Otherwise use its exact full title if known or if there are several windows.
+        No file paths, URLs, commands, typing or screen capture. Observe before input.
         A failed switch blocks other windows. Pass an empty bundle_id and no
         title to release the selection when the task is over.
         """
@@ -54,9 +106,16 @@ def register(mcp, get_agent, reset_snapshot, config, *, arm=None, disarm=None):
         try:
             if arm and bundle_id:
                 arm(agent)
+            if launch:
+                return agent.backend.switch_app(bundle_id, title, launch=True)
             return agent.backend.switch_app(bundle_id, title)
-        except TargetUnavailable as exc:
-            return f"NOT READY: {exc} Do not send input."
+        except InterruptedError as exc:
+            return f"STOPPED: {exc}. Wait for the user's instruction."
+        except (TargetUnavailable, WindowBindingLost) as exc:
+            return (
+                f"NOT READY: {exc} REPLAN: verify the original app and exact window. "
+                "Do not repeat a launch or send input to a different window."
+            )
         finally:
             if disarm and bundle_id:
                 disarm(agent)
@@ -96,6 +155,7 @@ def register(mcp, get_agent, reset_snapshot, config, *, arm=None, disarm=None):
         if not agent.view.enabled or not config.agent.vision:
             raise ValueError("Image capture disabled")
         backend = agent.backend
+        reset_snapshot()
         title = window.strip()
         if title and not backend.window_matches(title):
             frames.clear()
@@ -104,7 +164,6 @@ def register(mcp, get_agent, reset_snapshot, config, *, arm=None, disarm=None):
             if region is None:
                 raise ValueError("Provide a region within the previous frame to zoom.")
             region = frames.map_region(backend, frame, region)
-        reset_snapshot()
         info, data = frames.capture(
             backend, region=region, grid=grid, max_side=max_side, source_frame=frame or None
         )

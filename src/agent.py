@@ -87,7 +87,7 @@ class Agent:
         with open(self.output_dir / "audit.jsonl", "a", encoding="utf-8") as fh:
             fh.write(json.dumps(entry, ensure_ascii=False) + "\n")
 
-    def _execute(self, action: Action) -> str | None:
+    def _execute(self, action: Action, obs: Observation) -> str | None:
         b = self.backend
         if action.kind == "set_value":
             assert action.element_id and action.text is not None
@@ -105,7 +105,10 @@ class Agent:
             b.press(action.keys)
         elif action.kind == "scroll":
             assert action.x is not None and action.y is not None
-            b.scroll(action.x, action.y, action.amount)
+            if hasattr(b, "scroll_target"):
+                b.scroll_target(action, self.view, obs)
+            else:
+                b.scroll(action.x, action.y, action.amount)
         elif action.kind == "wait":
             self._wait(action.seconds)
         elif action.kind == "done":
@@ -282,7 +285,7 @@ class Agent:
                             self.overlay.ripple(*center)
                 else:
                     dispatched = action.kind != "wait"
-                    record.feedback = self._execute(action) or ""
+                    record.feedback = self._execute(action, obs) or ""
                 if pending:
                     self.pointer_guard.clear()
             record.ok = True

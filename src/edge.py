@@ -151,6 +151,15 @@ class EdgeView:
                 or (parent and e.parent_id == parent and e.id != source_id)
             )
         ]
+        # A click in a Mac editor expires its old ref even when labels did
+        # not change. Return the newly focused control without its contents.
+        if origin and origin.role in {"AXTextField", "AXTextArea"}:
+            matches = [
+                e for e in elements if e.focused and e.enabled
+                and (e.role, e.name, e.bounds) == (origin.role, origin.name, origin.bounds)
+            ]
+            if len(matches) == 1:
+                fields = [matches[0]] + [e for e in fields if e.id != matches[0].id]
         if not delta and not fields:
             return empty, ""
         delta.sort(

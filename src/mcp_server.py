@@ -16,7 +16,7 @@ from .backends import create_backend
 from .brain import Brain, parse_action
 from .config import load_config
 from .edge import EdgeView, Mode, pixel_diff
-from .execution import tab_feedback, tab_focus
+from .execution import TargetUnavailable, tab_feedback, tab_focus
 from .hotkey import HotkeyStop, parse_combo
 from .models import Action, Element, Gesture, Observation
 from .overlay import create_overlay
@@ -126,8 +126,43 @@ def _rename_hint(agent, window: str) -> str:
 def _read(agent, mode="auto", query="", limit=None, region=None, *, positions=False):
     global _snapshot
     _snapshot = Observation()
-    _snapshot, text = agent.view.read(mode, query, limit, region, compact=True, positions=positions)
-    return text
+    try:
+        _snapshot, text = agent.view.read(mode, query, limit, region, compact=True, positions=positions)
+        return text
+    except RuntimeError as exc:
+        if sys.platform != "darwin":
+            raise
+        from .backends.macos import WindowBindingLost
+
+        if not isinstance(exc, WindowBindingLost):
+            raise
+        return _mac_replan(agent, f"NOT READY: {exc}", refresh=False)
+
+
+def _mac_replan(agent, message, window="", *, refresh=True):
+    """Return evidence to the host model, never replay an action in the server."""
+    global _snapshot
+    if sys.platform != "darwin":
+        return message
+    from .macos_tools import refresh_controls
+
+    _reset_snapshot(agent)
+    if _mac_frames:
+        _mac_frames.clear()
+    if reason := agent._stop_reason():
+        return f"STOPPED: {reason}. Wait for the user's instruction."
+    if refresh and hasattr(agent.backend, "snapshot"):
+        try:
+            _snapshot, tree = refresh_controls(agent, window)
+            if tree:
+                return (message + "\nREPLAN: fresh controls in the original window. Re-evaluate "
+                        "the goal and remaining work. Never replay uncertain input.\n" + tree)
+        except Exception:  # No speculative OCR, new frontmost window or repeated input.
+            _reset_snapshot(agent)
+            if reason := agent._stop_reason():
+                return f"STOPPED: {reason}. Wait for the user's instruction."
+    return (message + "\nREPLAN: reselect the intended running window with switch_app if needed, "
+            "then observe and reassess. Never replay uncertain input.")
 
 
 @mcp.tool()
@@ -151,14 +186,19 @@ def observe(
     """
     if resume:
         _stop_event.clear()
+        if sys.platform == "darwin":
+            _reset_snapshot(_get_agent())
+            if _mac_frames:
+                _mac_frames.clear()
     if _interaction and _interaction.mouse.held:
         return "Finish the active gesture with gesture(action='up')."
     agent = _get_agent()
     if reason := agent._stop_reason():
         return f"STOPPED: {reason}. Wait for the user's instruction."
     if window.strip() and not agent.backend.window_matches(window.strip()):
-        return "NOT EXECUTED: window title mismatch. No screenshot taken." + _rename_hint(
-            agent, window
+        return _mac_replan(
+            agent, "NOT EXECUTED: window title mismatch. No screenshot taken."
+            + _rename_hint(agent, window), window, refresh=False
         )
     if mode == "cursor" and _interaction is not None and hasattr(agent, "pointer_guard"):
         _ensure_listener()
@@ -236,7 +276,9 @@ def act(
     On Mac, even for 逐字输入 / character-by-character typing, pass the entire
     intended string to ONE type call. The Mac types each character locally.
     Each input expires all refs. Never send separate tool calls per letter.
-    Pointer moves are smooth by default.
+    Pointer moves are smooth by default. Mac click includes smooth motion,
+    hover and a verified press. REPLAN means reconsider using fresh evidence,
+    not a request for manual approval. Do not replay an uncertain action.
     set_value replaces the whole field in one operation. key takes one chord
     in keys (e.g. ["command","f"] on macOS), scroll takes target and amount,
     wait takes seconds. window guards a title fragment or ref. check looks for
@@ -253,8 +295,9 @@ def act(
     if verify and not agent.view.enabled:
         return "Visual feedback is disabled. Retry without verify."
     if window.strip() and not agent.backend.window_matches(window.strip()):
-        return "NOT EXECUTED: Foreground title does not match. Observe again." + _rename_hint(
-            agent, window
+        return _mac_replan(
+            agent, "NOT EXECUTED: Foreground title does not match. Observe again."
+            + _rename_hint(agent, window), window, refresh=False
         )
     if gesture and (kind != "click" or buttons is not None or action_json is not None):
         raise ValueError("Use gesture only with a single click target.")
@@ -296,9 +339,24 @@ def act(
             context = candidates
             if not context and is_ref(target) and (_snapshot.elements or _snapshot.targets):
                 context = "Use current refs. Compare nearby labels and control states."
-            return f"NOT EXECUTED: {exc}\n{context}".strip()
+            message = f"NOT EXECUTED: {exc}\n{context}".strip()
+            if is_ref(target):
+                if _snapshot.elements or _snapshot.targets:
+                    if sys.platform == "darwin":
+                        message += "\nREPLAN: use the latest observation or observe again."
+                else:
+                    return _mac_replan(agent, message, window)
+            return message
 
     if buttons is None:
+        if sys.platform == "darwin":
+            from .backends.macos import WindowBindingLost
+            from .macos_tools import bind_action
+
+            try:
+                action = bind_action(agent.backend, action, _snapshot, legacy=action_json is not None)
+            except (TargetUnavailable, WindowBindingLost) as exc:
+                return _mac_replan(agent, f"NOT EXECUTED: {exc}", window)
         actions = [action]
     # A connection test must not install a global hook or spawn a GUI on macOS.
     quiet_wait = (
@@ -311,7 +369,9 @@ def act(
         _arm(agent)
     try:
         if window.strip() and not agent.backend.window_matches(window.strip()):
-            return "NOT EXECUTED: Foreground changed during lookup."
+            return _mac_replan(
+                agent, "NOT EXECUTED: Foreground changed during lookup.", window, refresh=False
+            )
         if expect_label.strip() or expect_region is not None:
             if (
                 not window.strip()
@@ -327,7 +387,9 @@ def act(
             found = agent.view.ocr.search(img, origin, "".join(expect_label.casefold().split()))
             agent.backend.check_foreground()
             if sum(t["text"].strip() == expect_label.strip() for t in found) != 1:
-                return "NOT EXECUTED: expected label not uniquely present. Check context."
+                return _mac_replan(
+                    agent, "NOT EXECUTED: expected label not uniquely present. Check context.", window
+                )
         before = agent.backend.capture() if verify else None
         expired_frame = ""
         if _mac_frames and actions[0].kind != "wait":
@@ -364,10 +426,13 @@ def act(
                         f"Do not replay completed presses. {record.error}"
                     )
                 if record.failure == "not_executed":
-                    return f"NOT EXECUTED: {record.error}"
+                    return _mac_replan(agent, f"NOT EXECUTED: {record.error}", window)
                 if record.failure == "unverified":
-                    return f"UNVERIFIED: {record.error}. Inspect the result before any further input. Do not replay."
-                return f"FAILED: {record.error}"
+                    return _mac_replan(
+                        agent, f"UNVERIFIED: {record.error}. Inspect the result before any further "
+                        "input. Do not replay.", window
+                    )
+                return _mac_replan(agent, f"FAILED: {record.error}", window)
         origin = None
         if action.kind in ("set_value", "invoke_element"):
             origin = next((e for e in _snapshot.elements if e.id == action.element_id), None)
@@ -430,9 +495,12 @@ def _disarm(agent, *, preserve_view=False):
         agent.overlay.dismiss(0.35)
 
 
-def _reset_snapshot():
+def _reset_snapshot(agent=None):
     global _snapshot
     _snapshot = Observation()
+    active = agent or _agent
+    if active is not None and hasattr(active.backend, "invalidate_observation"):
+        active.backend.invalidate_observation()
 
 
 def _finish_input(agent, held):
