@@ -8,6 +8,7 @@ from unittest.mock import Mock
 import pytest
 from PIL import Image, ImageGrab
 
+from src.backends import mac_pacing
 from src.backends.macos import MacOSBackend
 from src.execution import PointerRequired, TargetUnavailable
 from src.perception import merge_button_labels
@@ -18,6 +19,10 @@ class FakeAX(SimpleNamespace):
     kAXErrorActionUnsupported = -25206
     kAXErrorCannotComplete = -25204
     kCGHIDEventTap = 0
+    kCGEventFlagMaskCommand = 1 << 20
+    kCGEventFlagMaskControl = 1 << 18
+    kCGEventFlagMaskAlternate = 1 << 19
+    kCGEventFlagMaskShift = 1 << 17
 
     def __getattr__(self, name):
         if name.startswith("kAX") and name.endswith("Attribute"):
@@ -27,6 +32,12 @@ class FakeAX(SimpleNamespace):
 
 @pytest.fixture
 def mac(monkeypatch):
+    if sys.platform == "darwin":
+        # Import the real Cocoa segmenter before replacing the AX test modules.
+        import Foundation  # noqa: F401
+    else:
+        # Non-Mac tests use single-codepoint examples only.
+        monkeypatch.setattr(mac_pacing, "graphemes", iter)
     nodes = {
         "root": {"AXFocusedApplication": "app"},
         "app": {"AXFocusedWindow": "window", "AXFocusedUIElement": "field"},
@@ -44,15 +55,19 @@ def mac(monkeypatch):
         AXUIElementCopyElementAtPosition=Mock(return_value=(0, "button")),
         AXUIElementSetAttributeValue=Mock(return_value=0),
         AXUIElementPerformAction=Mock(return_value=0),
-        CGEventCreateKeyboardEvent=lambda source, key, down: {"down": down},
+        CGEventCreateKeyboardEvent=lambda source, key, down: {"down": down, "code": key},
+        CGEventSetFlags=lambda event, flags: event.update(flags=flags),
         CGEventKeyboardSetUnicodeString=lambda event, n, s: event.update(n=n, s=s),
         CGEventPost=Mock(),
     )
     monkeypatch.setitem(sys.modules, "ApplicationServices", api)
     monkeypatch.setitem(sys.modules, "objc", SimpleNamespace(error=ValueError))
     backend = MacOSBackend()
+    backend._pause = Mock(side_effect=lambda _: backend._check_stop())
     backend._gui = Mock()
-    backend._gui.isValidKey.side_effect = lambda key: key in {"command", "shift", "s"}
+    backend._gui.isValidKey.side_effect = lambda key: key in {"command", "shift", "s", "a"}
+    backend._gui.isShiftCharacter.return_value = False
+    backend._gui.platformModule.keyboardMapping = {"s": 1, "a": 0}
     return backend
 
 
@@ -141,11 +156,31 @@ def test_only_an_explicitly_unsupported_press_permits_pointer_fallback(mac):
 
 def test_command_alias_validated_before_any_key(mac):
     mac.press(["cmd", "s"])
-    mac._gui.hotkey.assert_called_once_with("command", "s")
+    events = [c.args[1] for c in mac._as.CGEventPost.call_args_list]
+    mask = mac._as.kCGEventFlagMaskCommand
+    assert events == [{"code": 1, "down": d, "flags": mask if d else 0} for d in (True, False)]
     with pytest.raises(TargetUnavailable):
         mac.press(["command", "nonexistent"])
-    assert mac._gui.hotkey.call_count == 1
+    with pytest.raises(TargetUnavailable):
+        mac.press(["command", "s", "a"])
+    assert mac._as.CGEventPost.call_count == 2
+    mac._gui.hotkey.assert_not_called()
     mac._gui.press.assert_not_called()
+
+
+def test_command_a_keycode_zero_and_multiple_flags(mac):
+    mac.press(["⌘", "shift", "a"])
+    events = [c.args[1] for c in mac._as.CGEventPost.call_args_list]
+    mask = mac._as.kCGEventFlagMaskCommand | mac._as.kCGEventFlagMaskShift
+    assert events == [{"code": 0, "down": d, "flags": mask if d else 0} for d in (True, False)]
+
+
+def test_tab_does_not_inherit_chord_modifiers(mac):
+    mac._gui.isValidKey.side_effect = lambda key: key == "tab"
+    mac._gui.platformModule.keyboardMapping = {"tab": 48}
+    mac.press(["tab"])
+    events = [c.args[1] for c in mac._as.CGEventPost.call_args_list]
+    assert events == [{"code": 48, "down": d, "flags": 0} for d in (True, False)]
 
 
 def test_quartz_preserves_utf16_and_reports_readback_without_echo(mac):
@@ -159,8 +194,10 @@ def test_quartz_preserves_utf16_and_reports_readback_without_echo(mac):
     mac._as.CGEventPost.side_effect = post
     result = mac.type_text(text.replace("\n", "\r\n"), field.id)
     calls = [c.args[1] for c in mac._as.CGEventPost.call_args_list]
-    assert [e["down"] for e in calls] == [True, False, True, False]
-    assert [e["n"] for e in calls] == [11, 11, 3, 3]
+    assert [e["down"] for e in calls] == [True, False] * len(text)
+    assert all(e["flags"] == 0 for e in calls)
+    assert [e["n"] for e in calls] == [len(c.encode("utf-16-le")) // 2 for c in text for _ in range(2)]
+    assert [e["s"] for e in calls[::2]] == list(text)
     assert mac._as.nodes["field"]["AXValue"] == text
     assert "verified by field readback" in result and text not in result
 
@@ -170,7 +207,7 @@ def test_write_only_once_when_native_insertion_fails(mac):
     mac._as.AXUIElementSetAttributeValue.return_value = -25204
     with pytest.raises(RuntimeError, match="AXUIElementSetAttributeValue"):
         mac.type_text("中文")
-    mac._as.AXUIElementSetAttributeValue.assert_called_once_with("field", "AXSelectedText", "中文")
+    mac._as.AXUIElementSetAttributeValue.assert_called_once_with("field", "AXSelectedText", "中")
     mac._as.CGEventPost.assert_not_called()
 
 
@@ -236,3 +273,173 @@ def test_native_ax_value_and_in_memory_unicode_event(monkeypatch):
     event = api.CGEventCreateKeyboardEvent(None, 0, True)
     api.CGEventKeyboardSetUnicodeString(event, 4, "测🙂试")
     assert api.CGEventKeyboardGetUnicodeString(event, 20, None, None) == (4, "测🙂试")
+
+
+@pytest.mark.parametrize("end", [(490, 200), (10, 2), (-120, 30), (33, 29), (32, 29)])
+def test_pointer_trajectory_has_precise_landing_and_unique_deadlines(end):
+    start = (32, 29)
+    path = list(mac_pacing.trajectory(start, end, (-130, 0, 700, 220)))
+    if end == start:
+        assert not path
+        return
+    assert path[-1][1] == end
+    assert all(a[0] < b[0] and a[1] != b[1] for a, b in zip(path, path[1:]))
+    assert all(0 < t <= 0.81 and -130 <= x < 570 and 0 <= y < 220 for t, (x, y) in path)
+    if end == (490, 200):
+        assert len(path) > 10
+        # A curved trajectory, with larger steps near the middle.
+        mid = len(path) // 2
+        assert path[mid][1][0] - path[mid - 1][1][0] > path[1][1][0] - path[0][1][0]
+        assert any(abs((x - 32) * 171 - (y - 29) * 458) > 4000 for _, (x, y) in path)
+
+
+def wire_pointer(mac, interrupt=None):
+    mac._gui.position.return_value = (45, 30)
+    mac._bounds = lambda e: (160, 70, 60, 40) if e == "button" else (0, 0, 450, 320)
+
+    def step(x, y, *, _pause):
+        assert not _pause
+        mac._gui.position.return_value = (x, y)
+        if interrupt:
+            interrupt()
+
+    mac._gui.moveTo.side_effect = step
+
+
+@pytest.mark.parametrize("reason", ["physical_pointer", "stop", "focus", "window", "covered"])
+def test_pointer_interruption_never_repositions_or_clicks(mac, reason):
+    def interrupt():
+        if reason == "physical_pointer":
+            mac._gui.position.return_value = (300, 200)
+        elif reason == "stop":
+            mac.stop_check = lambda: "stopped"
+        elif reason == "window":
+            mac._as.nodes["app"]["AXFocusedWindow"] = "other"
+        elif reason == "covered":
+            mac._as.nodes["button"]["AXWindow"] = "other"
+        else:
+            mac._as.nodes["app"]["AXFocusedUIElement"] = "button"
+
+    wire_pointer(mac, interrupt)
+    with pytest.raises((RuntimeError, InterruptedError)):
+        mac.invoke(mac.snapshot()[2].id)
+    if reason != "covered":
+        assert mac._gui.moveTo.call_count == 1
+    mac._gui.click.assert_not_called()
+    mac._as.AXUIElementPerformAction.assert_not_called()
+
+
+def test_native_press_follows_trajectory_exactly_once(mac):
+    wire_pointer(mac)
+    mac.invoke(mac.snapshot()[2].id)
+    assert mac._gui.moveTo.call_count > 5
+    assert mac.position() == (190, 90)
+    mac._as.AXUIElementPerformAction.assert_called_once_with("button", "AXPress")
+    mac._gui.click.assert_not_called()
+
+
+def test_rhythm_has_word_and_sentence_pauses_and_bounded_total_delay():
+    steps = mac_pacing.typing_steps("abc def, yes.\nOK", paced=True, native=True)
+    delays = [pause for pause, _ in steps]
+    assert delays[0] == 0 and 0 < delays[3] < delays[1] < delays[4] < delays[8] < delays[13]
+    for native in (True, False):
+        text = "abcdefghijklmnop! " * 150
+        groups = mac_pacing.typing_steps(text, paced=True, native=native)
+        assert "".join(chunk for _, chunk in groups) == text
+        assert 0 < sum(t for t, _ in groups) <= 10.00001
+        assert len(groups) < len(text)
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="Cocoa text segmentation")
+def test_mac_pacing_preserves_composed_characters_across_native_and_quartz(mac):
+    pieces = ["e\u0301", "🇨🇳", "👩🏽‍💻", "。", "好"]
+    text = "".join(pieces)
+    assert list(mac_pacing.graphemes(text)) == pieces
+    mac.type_text(text)
+    events = [c.args[1] for c in mac._as.CGEventPost.call_args_list]
+    assert [e["s"] for e in events if e["down"]] == pieces
+    assert all(e["n"] == len(e["s"].encode("utf-16-le")) // 2 for e in events)
+    mac._as.AXUIElementIsAttributeSettable.side_effect = lambda *a: (0, True)
+    mac.type_text(text)
+    calls = mac._as.AXUIElementSetAttributeValue.call_args_list
+    assert [call.args[2] for call in calls] == pieces
+
+
+@pytest.mark.parametrize("reason", ["focus", "protected", "denied", "stop", "disabled"])
+def test_partial_ax_edit_is_never_reported_as_not_executed(mac, reason):
+    api = mac._as
+    api.AXUIElementIsAttributeSettable.side_effect = lambda *a: (0, True)
+
+    def insert(control, attr, fragment):
+        assert (control, attr, fragment) == ("field", "AXSelectedText", "a")
+        if reason == "focus":
+            api.nodes["app"]["AXFocusedUIElement"] = "button"
+        elif reason == "protected":
+            api.nodes["field"]["AXProtectedContent"] = True
+        elif reason == "denied":
+            api.AXUIElementIsAttributeSettable.side_effect = lambda *a: (0, False)
+        elif reason == "disabled":
+            api.nodes["field"]["AXEnabled"] = False
+        else:
+            mac.stop_check = lambda: "stopped"
+        return 0
+
+    api.AXUIElementSetAttributeValue.side_effect = insert
+    with pytest.raises((InterruptedError, RuntimeError), match="1/3.*Do not replay") as error:
+        mac.type_text("abc")
+    assert "abc" not in str(error.value)
+    assert not isinstance(error.value, TargetUnavailable)
+    api.AXUIElementSetAttributeValue.assert_called_once()
+    api.CGEventPost.assert_not_called()
+
+
+def test_atomic_replacement_and_opt_out_do_not_stream(mac):
+    api = mac._as
+    api.AXUIElementIsAttributeSettable.side_effect = lambda *a: (0, True)
+    field = mac.snapshot()[1]
+    mac.set_value(field.id, "replace")
+    api.AXUIElementSetAttributeValue.assert_called_once_with("field", "AXValue", "replace")
+    api.AXUIElementSetAttributeValue.reset_mock()
+    mac.paced = False
+    mac.type_text("whole text")
+    api.AXUIElementSetAttributeValue.assert_called_once_with("field", "AXSelectedText", "whole text")
+    mac.move_to(20, 40)
+    mac._gui.moveTo.assert_called_once_with(20, 40)
+
+
+def test_landing_patch_never_selects_another_window_or_an_ambiguous_surface(mac, monkeypatch):
+    from io import BytesIO
+
+    data = BytesIO()
+    Image.new("RGB", (60, 40), "blue").save(data, "PNG")
+    rep = Mock()
+    rep.alloc.return_value.initWithCGImage_.return_value.representationUsingType_properties_.return_value = data.getvalue()
+    monkeypatch.setitem(sys.modules, "AppKit", SimpleNamespace(
+        NSBitmapImageFileTypePNG=4, NSBitmapImageRep=rep,
+    ))
+    rect = {"X": 10, "Y": 10, "Width": 100, "Height": 80}
+    windows = [{"id": 8, "pid": 999, "bounds": rect}, {"id": 5, "pid": 1, "bounds": rect}]
+    quartz = SimpleNamespace(
+        kCGWindowListOptionOnScreenOnly=1, kCGWindowListOptionIncludingWindow=8,
+        kCGWindowNumber="id", kCGWindowOwnerPID="pid", kCGWindowBounds="bounds",
+        kCGWindowImageBoundsIgnoreFraming=1, kCGWindowImageNominalResolution=16,
+        CGWindowListCopyWindowInfo=lambda *_: windows, CGWindowListCreateImage=Mock(),
+    )
+    monkeypatch.setitem(sys.modules, "Quartz", quartz)
+    mac._as.AXUIElementGetPid = Mock(return_value=(0, 1))
+    mac._bounds = Mock(return_value=(10, 10, 100, 80))
+    mac.capture = Mock(return_value="visible area")
+    region = (-10, -10, 50, 40)
+    image, origin = mac.capture_landing(region)
+    quartz.CGWindowListCreateImage.assert_called_once_with(((10, 10), (30, 20)), 8, 5, 17)
+    assert origin == (10, 10) and image.size == (30, 20)
+    windows.append({"id": 7, "pid": 1, "bounds": rect})
+    assert mac.capture_landing(region) == "visible area"
+    mac.capture.assert_called_once_with(region)
+    mac._as.nodes["button"]["AXWindow"] = "another"
+    with pytest.raises(RuntimeError, match="covered"):
+        mac.capture_landing(region)
+    assert quartz.CGWindowListCreateImage.call_count == 1
+    mac._as.CGPreflightScreenCaptureAccess.return_value = False
+    with pytest.raises(PermissionError, match="Screen Recording"):
+        mac.capture_landing(region)
