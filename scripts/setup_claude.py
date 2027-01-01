@@ -24,6 +24,7 @@ _RECOVERY_MAC_SKILL = "4782eba74df9a238d4326a6b3f0dd1d12a213b7c1f282bdc83f59dddf
 _MODEL_MAC_SKILL = "633f58c64ed9e277bd30bfa07151dbe13ea4f28653aac85f9ac88e2a5d3d172d"  # 9cbb022
 _CROSS_MAC_SKILL = "b6578eab56a3d57700daaa16bedeb39f8a68eed18ac90dec976757e5368db2de"  # c5f3502
 _VISUAL_MAC_SKILL = "1f110362c5fd751be23410d70299791fe0229f495919f508d14df4fbcd8f6a39"  # 00d845b
+_FOCUS_MAC_SKILL = "be0a61d76b67bfb27fbe31cc64bb38fa320961e0c046a39b815a82d1533dbc7d"  # ad01f91
 ENTRY = {
     "command": sys.executable,
     "args": ["-I", "-X", "utf8", str(Path(__file__).with_name("claude_mcp.py").resolve())],
@@ -120,7 +121,7 @@ def install_skill(path: Path, source: Path, *, check_only: bool = False):
             sys.platform != "darwin" or source.name != "macos.md"
             or hashlib.sha256(old).hexdigest() not in {
                 _PREVIOUS_MAC_SKILL, _SWITCH_MAC_SKILL, _RECOVERY_MAC_SKILL, _MODEL_MAC_SKILL,
-                _CROSS_MAC_SKILL, _VISUAL_MAC_SKILL,
+                _CROSS_MAC_SKILL, _VISUAL_MAC_SKILL, _FOCUS_MAC_SKILL,
             }
         ):
             raise ValueError(f"A different computer-use Skill exists at {path}. No changes made.")
