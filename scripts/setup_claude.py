@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import hashlib
 import json
 import os
 import shutil
@@ -16,6 +17,8 @@ from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 
 SERVER_NAME = "computer"
+# Exact unmodified Mac skill shipped before switch_app (release 6201192).
+_PREVIOUS_MAC_SKILL = "3bacbc1aee3022012f3294819cb4198e1631e4b8fea4af16075b78b22f378967"
 ENTRY = {
     "command": sys.executable,
     "args": ["-I", "-X", "utf8", str(Path(__file__).with_name("claude_mcp.py").resolve())],
@@ -37,7 +40,7 @@ async def check_stdio(entry):
         tools = {tool.name: tool for tool in (await session.list_tools()).tools}
         expected = {"observe", "act"}
         if sys.platform == "darwin":
-            expected.update({"request_access", "vision"})
+            expected.update({"request_access", "vision", "switch_app"})
         if sys.platform == "win32":
             expected.update(
                 {
@@ -102,8 +105,25 @@ def install_skill(path: Path, source: Path, *, check_only: bool = False):
     if path.is_symlink() or path.parent.is_symlink():
         raise ValueError(f"Refusing to replace a linked skill: {path}")
     if path.exists():
-        if path.read_bytes() != body:
+        old = path.read_bytes()
+        if old == body:
+            return
+        if (
+            sys.platform != "darwin" or source.name != "macos.md"
+            or hashlib.sha256(old).hexdigest() != _PREVIOUS_MAC_SKILL
+        ):
             raise ValueError(f"A different computer-use Skill exists at {path}. No changes made.")
+        if not check_only:
+            with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as fh:
+                tmp = Path(fh.name)
+                fh.write(body)
+            try:
+                if path.is_symlink() or path.read_bytes() != old:
+                    raise RuntimeError("Skill changed during upgrade. No changes made.")
+                tmp.replace(path)
+            finally:
+                tmp.unlink(missing_ok=True)
+            print("Updated project Mac Skill:", path)
         return
     if not check_only:
         path.parent.mkdir(parents=True, exist_ok=True)
