@@ -9,11 +9,13 @@ from mcp.server.fastmcp import FastMCP
 from mcp.server.fastmcp.exceptions import ToolError
 from PIL import Image
 
+from test_macos_backend import mac, running_editor  # noqa: F401
+
 from scripts import setup_claude
 from src import macos_tools, mcp_server, skill
 from src.agent import Agent
 from src.config import Config
-from src.models import Action
+from src.models import Action, Observation
 from src.safety import RiskLevel, SafetyPolicy
 
 
@@ -272,3 +274,173 @@ def test_implicit_mac_field_and_legacy_ids_share_current_observation(monkeypatch
     backend.click.assert_not_called()
     agent.stop_event.set()
     assert "STOPPED" in mcp_server.act(kind="type", text="more")
+
+
+@pytest.fixture
+def document(mac, running_editor, monkeypatch, tmp_path):
+    """Selected document with working AX focus, no real screen, keyboard or clipboard."""
+    agent = Agent(backend=mac, output_dir=tmp_path)
+    mac.switch_app("com.apple.TextEdit", "Demo")
+    mac._bounds = Mock(return_value=(10, 20, 160, 100))
+    mac.capture = Mock(side_effect=lambda region: (
+        Image.new("RGB", region[2:], "white"), region[:2]) if region else
+        (Image.new("RGB", (160, 100), "white"), (10, 20)))
+    mac._as.nodes["field"].update(AXValue="private draft", AXNumberOfCharacters=13,
+                                  AXDescription="private label", AXSelectedTextRange=(13, 0))
+    mac._as.kAXValueCFRangeType = 4
+    mac._as.AXValueGetValue = lambda value, kind, _: (True, value)
+    m = FastMCP("test")
+    frames = macos_tools.register(m, lambda: agent, mcp_server._reset_snapshot, Config(),
+                                   observe_focus=mcp_server._mac_focus)
+    for key, value in dict(_get_agent=lambda: agent, _agent=agent, _mac_frames=frames,
+                           _snapshot=Observation(), _interaction=None, _arm=Mock(), _armed_until=0,
+                           sys=SimpleNamespace(platform="darwin")).items():
+        monkeypatch.setattr(mcp_server, key, value)
+    return mac, agent, frames, m
+
+
+def test_same_document_vision_and_key_include_fresh_ax_evidence(document):
+    b, _, frames, m = document
+    meta = asyncio.run(m.call_tool("vision", {}))[0].text
+    first = mcp_server._snapshot.elements[0]
+    assert first.id in meta and "private" not in meta and not first.value
+    assert "Fresh AX focus" in meta and first.id in b._selections
+    previous = frames.last_id
+    text, _ = mcp_server.act(kind="key", keys=["a"], next_frame=True, frame=previous)
+    b._gui.press.assert_called_once_with("a")
+    second = mcp_server._snapshot.elements[0]
+    assert first.id != second.id and first.id not in b._elements
+    assert second.id in text and "private" not in text and "Fresh AX focus" in text
+    assert frames.last_id != previous
+    b._as.nodes["field"]["AXSelectedTextRange"] = (0, 1)
+    result = mcp_server.act(kind="type", target=second.id, text="example")
+    assert "NOT EXECUTED" in result and "selection" in result
+    b._as.CGEventPost.assert_not_called()
+
+
+@pytest.mark.parametrize("change", [
+    "protected", "disabled", "foreign", "crop", "lost", "stop", "sheet", "stale", "title",
+])
+def test_post_key_focus_is_scoped_and_never_retries(document, change):
+    b, agent, frames, m = document
+    params = {"region": [30, 30, 40, 40]} if change == "crop" else {}
+    asyncio.run(m.call_tool("vision", params))
+    if change == "crop":
+        assert b._observed_focus is None and not mcp_server._snapshot.elements
+        assert "NOT EXECUTED" in mcp_server.act(kind="key", keys=["a"])
+        b._gui.press.assert_not_called()
+        return
+
+    def press(_):
+        field = b._as.nodes["field"]
+        if change == "protected":
+            field["AXProtectedContent"] = True
+        if change == "disabled":
+            field["AXEnabled"] = False
+        if change == "foreign":
+            field["AXWindow"] = "other_window"
+        if change == "lost":
+            b._as.nodes["root"]["AXFocusedApplication"] = "other_app"
+        if change == "stop":
+            agent.stop_event.set()
+        if change == "sheet":
+            b._on_sheet = Mock(return_value=True)
+        if change == "title":
+            b._as.nodes["window"]["AXTitle"] = "New title"
+
+    b._gui.press.side_effect = press
+    if change == "stale":
+        b._as.nodes["app"]["AXFocusedUIElement"] = "button"
+    result = mcp_server.act(kind="key", keys=["a"], next_frame=True, frame=frames.last_id)
+    if change == "stale":
+        assert result.startswith("NOT EXECUTED")
+        b._gui.press.assert_not_called()
+        return
+    b._gui.press.assert_called_once_with("a")
+    text = result[0] if isinstance(result, list) else result
+    assert text.startswith("executed: key") and "Fresh AX focus" not in text
+    assert b._observed_focus is None and not mcp_server._snapshot.elements
+    if change in ("lost", "stop", "foreign", "title"):
+        assert "Do not replay" in text and not frames.last_id and isinstance(result, str)
+
+
+@pytest.mark.parametrize("outcome", ["verified", "unknown", "moved"])
+def test_switch_and_verified_input_need_no_repeated_observation(document, outcome):
+    b, _, _, m = document
+    status = asyncio.run(m.call_tool("switch_app", {"bundle_id": "com.apple.TextEdit"}))
+    field = mcp_server._snapshot.elements[0]
+    assert field.id in status[1]["result"] and "private" not in status[1]["result"]
+    b.capture.assert_not_called()
+
+    def type_once(text, element_id):
+        assert field.id == element_id
+        if outcome == "moved":
+            b._as.nodes["app"]["AXFocusedUIElement"] = "button"
+        return "readback unconfirmed" if outcome == "unknown" else "verified by field readback"
+
+    b.type_text = Mock(side_effect=type_once)
+    result = mcp_server.act(kind="type", target=field.id, text="new")
+    assert not mcp_server._snapshot.elements and field.id not in b._elements
+    assert ("Fresh AX focus" in result) == (outcome == "verified")
+    key = mcp_server.act(kind="key", keys=["a"])
+    assert ("executed: key" in key) == (outcome == "verified")
+    assert b._gui.press.call_count == int(outcome == "verified")
+    b.type_text.assert_called_once()
+
+
+@pytest.mark.parametrize("during", ["vision", "post_key", "after_focus"])
+def test_discard_focus_and_picture_if_focus_moves_during_capture(document, during):
+    b, _, frames, m = document
+    if during != "vision":
+        asyncio.run(m.call_tool("vision", {}))
+    original = b.capture if during != "after_focus" else b.observe_focus
+
+    def change(*args, **kwargs):
+        data = original(*args, **kwargs)
+        b._as.nodes["app"]["AXFocusedUIElement"] = "button"
+        return data
+
+    if during == "after_focus":
+        b.observe_focus = change
+    else:
+        b.capture = change
+    if during == "vision":
+        result = asyncio.run(m.call_tool("vision", {}))
+        assert len(result) == 1 and "REPLAN" in result[0].text
+    else:
+        result = mcp_server.act(kind="key", keys=["a"], next_frame=True, frame=frames.last_id)
+        assert isinstance(result, str) and "executed: key" in result and "Do not replay" in result
+        b._gui.press.assert_called_once_with("a")
+    assert not frames.last_id and not mcp_server._snapshot.elements and b._observed_focus is None
+
+
+@pytest.mark.parametrize("change", ["different_field", "late_draft", "unknown_size", "empty"])
+def test_switched_field_and_empty_status_are_one_observation(document, change):
+    b, _, _, m = document
+    field = b._as.nodes["field"]
+    field["AXNumberOfCharacters"] = 0
+    original = b.observe_focus
+
+    def after_activation(expected, **kwargs):
+        assert expected == "field"
+        if change == "different_field":
+            b._as.nodes["app"]["AXFocusedUIElement"] = "button"
+        if change == "late_draft":
+            field["AXNumberOfCharacters"] = 13
+        if change == "unknown_size":
+            del field["AXNumberOfCharacters"]
+        return original(expected, **kwargs)
+
+    b.observe_focus = after_activation
+    status = asyncio.run(m.call_tool("switch_app", {"bundle_id": "com.apple.TextEdit"}))[1]["result"]
+    if change == "different_field":
+        assert "empty=" not in status and "Focused field" not in status
+        assert not mcp_server._snapshot.elements and b._observed_focus is None
+    else:
+        ref = mcp_server._snapshot.elements[0].id
+        assert ref in status and "private" not in status
+        if change == "unknown_size":
+            assert "empty=" not in status and ref not in b._field_sizes
+        else:
+            assert f"empty={change == 'empty'}" in status
+            assert b._field_sizes[ref] == (0 if change == "empty" else 13)

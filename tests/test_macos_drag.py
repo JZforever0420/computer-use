@@ -244,11 +244,13 @@ def test_no_image_or_replay_on_failed_dispatch_or_feedback(session, case):
     b.drag_current.assert_called_once()
 
 
-@pytest.mark.parametrize("case", ["click", "no_frame", "disabled", "policy"])
-def test_next_frame_only_for_enabled_authorized_frame_drags_or_scrolls(session, case, monkeypatch):
+@pytest.mark.parametrize("case", ["double_click", "no_frame", "disabled", "policy"])
+def test_next_frame_rejects_mixed_or_unauthorized_actions(session, case, monkeypatch):
     b, _, _, args = session
     b.scroll = b.drag_current = Mock()
-    if case != "click":
+    if case == "double_click":
+        args.update(gesture="double")
+    else:
         args.update(kind="scroll", amount=3)
     if case == "no_frame":
         args["frame"] = ""
@@ -391,3 +393,141 @@ def test_drag_probes_each_endpoint_before_pinning_ax_group(session, change):
         assert b.position() != start
     if change != "none":
         assert result.startswith("STOPPED" if change == "stop" else "NOT EXECUTED")
+
+
+@pytest.mark.parametrize("kind", ["click", "move"])
+def test_single_frame_actions_return_fresh_image_without_implicit_second_input(session, kind):
+    b, a, frames, args = session
+    args.update(kind=kind, next_frame=True)
+    send = b.move_to
+
+    def move(x, y):
+        send(x, y)
+        b.rendered.paste("red", (5, 5, 65, 38))
+
+    b.move_to = move
+    text, image = server.act(**args)
+    assert f"executed: {kind}" in text and f"frame={frames.last_id}" in text
+    assert frames.last_id != args["frame"]
+    with Image.open(io.BytesIO(image.data)) as png:
+        assert png.size == (160, 80) and png.getpixel((10, 10)) == (255, 0, 0)
+    a.view.changes.assert_not_called()
+    assert "NOT EXECUTED" in server.act(**args)
+    assert b.clicks == int(kind == "click")
+
+
+@pytest.mark.parametrize("case", ["stale", "focus", "disabled", "point", "force", "unsafe", "valid"])
+def test_key_feedback_only_scopes_image_and_never_replaces_focus(session, case, monkeypatch):
+    b, _, frames, args = session
+    b.press = Mock()
+    b.require_key_focus = Mock()
+    query = dict(kind="key", keys=["f2"], next_frame=True, frame=args["frame"])
+    if case == "stale":
+        frames.clear()
+    elif case == "focus":
+        b.require_key_focus.side_effect = TargetUnavailable("Changed")
+    elif case == "disabled":
+        monkeypatch.setattr(server._config.agent, "vision", False)
+    elif case == "point":
+        query["point"] = [1, 1]
+    elif case == "force":
+        query["force"] = True
+    elif case == "unsafe":
+        query["keys"] = ["command", "q"]
+    result = server.act(**query)
+    if case == "valid":
+        assert result[0].startswith("executed: key") and frames.last_id != query["frame"]
+        b.require_key_focus.assert_called_once()
+        b.press.assert_called_once_with(["f2"])
+    else:
+        assert isinstance(result, str) and result.startswith(("NOT EXECUTED", "BLOCKED"))
+        b.press.assert_not_called()
+
+
+@pytest.mark.parametrize("keys", [["delete"], ["shift", "delete"], ["alt", "backspace"]])
+def test_post_click_feedback_does_not_bypass_selection_pixel_check(session, keys):
+    b, _, frames, args = session
+    b.press = Mock()
+    b.require_key_focus = Mock()
+    text, _ = server.act(**args, next_frame=True)
+    assert frames.last_id in text
+    b.rendered.putpixel((161, 81), (255, 0, 0))
+    denied = server.act(kind="key", keys=keys, frame=frames.last_id, next_frame=True)
+    assert denied.startswith("NOT EXECUTED") and "selection" in denied
+    assert not frames.last_id and b.clicks == 1
+    b.press.assert_not_called()
+
+
+@pytest.mark.parametrize("case", ["bare", "wrong", "confirmed", "separate"])
+def test_auto_click_image_requires_model_to_return_frame_for_deletion(session, case):
+    b, _, frames, args = session
+    b.press = Mock()
+    b.require_key_focus = Mock()
+    text, _ = server.act(**args, next_frame=True)
+    assert "Before Delete" in text and "next_frame=true" in text
+    key_args = {}
+    if case == "confirmed":
+        key_args = dict(frame=frames.last_id, next_frame=True)
+    if case == "wrong":
+        key_args = dict(frame=args["frame"], next_frame=True)
+    if case == "separate":
+        frames.capture(b, hints=False)
+    result = server.act(kind="key", keys=["delete"], **key_args)
+    if case in ("bare", "wrong"):
+        assert result.startswith("NOT EXECUTED") and not frames.last_id
+        b.press.assert_not_called()
+    else:
+        assert "executed: key" in (result[0] if isinstance(result, list) else result)
+        b.press.assert_called_once_with(["delete"])
+    assert b.clicks == 1
+
+
+@pytest.mark.parametrize("case", [
+    "start", "destination", "no_request", "occluded", "focus", "pointer", "geometry", "esc", "late",
+])
+def test_pixel_change_before_motion_gives_observation_only_in_original_context(session, case):
+    b, agent, frames, args = session
+    args.update(kind="drag", end_point=[130, 55], next_frame=case != "no_request")
+    origin = b.position()
+    b.rendered.putpixel((161, 81) if case == "start" else (261, 111), (255, 0, 0))
+    b.move_to = Mock()
+    b.drag_current = Mock()
+    read, checked = b.capture, b.pointer_identity
+    full = []
+
+    def capture(region):
+        result = read(region)
+        if region == (-300, 10, 320, 160):
+            full.append(region)
+            if len(full) == 2 and case == "late":
+                b.position_now = (99, 88)
+        return result
+
+    def identity(point):
+        if len(full) and point == (-39, 121):
+            if case == "occluded":
+                b.check_points = Mock(side_effect=RuntimeError("covered"))
+            if case == "focus":
+                b.pointer_identity = lambda p: {**checked(p), "focus": "new"}
+            if case == "geometry":
+                b.state += 1
+            if case == "pointer":
+                b.position_now = (1, 1)
+            if case == "esc":
+                agent.stop_event.set()
+        return checked(point)
+
+    b.pointer_identity, b.capture = identity, capture
+    result = server.act(**args)
+    b.move_to.assert_not_called()
+    b.drag_current.assert_not_called()
+    assert not b.clicks
+    if case in ("start", "destination"):
+        message, image = result
+        assert f"NOT EXECUTED: Drag {case} changed" in message and "REPLAN" in message
+        assert frames.last_id != args["frame"] and f"frame={frames.last_id}" in message
+        assert image.data and len(full) == 2 and b.position() == origin
+    else:
+        assert not frames.last_id and isinstance(result, str)
+        assert result.startswith("STOPPED" if case == "esc" else "NOT EXECUTED")
+        assert len(full) == (2 if case == "late" else 1)
