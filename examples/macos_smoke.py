@@ -235,7 +235,8 @@ async def run(entry, *, measure=False):
             ):
                 await session.initialize()
                 tools = {t.name for t in (await session.list_tools()).tools}
-                require(tools == {"act", "observe", "vision", "request_access"}, "Unexpected tools")
+                require(tools == {"act", "observe", "vision", "request_access", "switch_app"},
+                        "Unexpected tools")
                 status = (await session.call_tool("request_access", {})).structuredContent
                 require(status and all(status.values()), f"Permissions missing for test host: {status}")
 
