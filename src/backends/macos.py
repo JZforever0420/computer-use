@@ -74,6 +74,7 @@ class _WindowBinding:
     app: object
     window: object
     pid: int
+    title: str | None = None
 
 
 @dataclass(frozen=True, repr=False)
@@ -97,6 +98,8 @@ class MacOSBackend(PerceptionBackend, ExecutionBackend):
         self._ids = itertools.count(1)
         self._window = None
         self._binding = None
+        self._observed_focus = None
+        self._field_sizes: dict[str, int] = {}
         self._elements: dict[str, tuple[object, str, str]] = {}
         self.stop_check = None
         self.paced = True
@@ -153,7 +156,8 @@ class MacOSBackend(PerceptionBackend, ExecutionBackend):
 
     def _secure(self, element) -> bool:
         return (
-            self._attr(element, self._as.kAXSubroleAttribute) == "AXSecureTextField"
+            self._attr(element, self._as.kAXRoleAttribute) == "AXSecureTextField"
+            or self._attr(element, self._as.kAXSubroleAttribute) == "AXSecureTextField"
             or bool(self._attr(element, "AXProtectedContent"))
         )
 
@@ -196,8 +200,15 @@ class MacOSBackend(PerceptionBackend, ExecutionBackend):
 
     # ---- perception -------------------------------------------------
 
-    def snapshot(self, *, max_depth: int = 12, max_elements: int = 400) -> list[Element]:
-        self._elements = {}
+    def invalidate_observation(self):
+        self._elements.clear()
+        self._field_sizes.clear()
+        self._observed_focus = None
+
+    def snapshot(
+        self, *, max_depth: int = 12, max_elements: int = 400, same_window: bool = False
+    ) -> list[Element]:
+        self.invalidate_observation()
         elements: list[Element] = []
 
         def walk(element, depth: int, parent_id: str | None) -> None:
@@ -213,6 +224,10 @@ class MacOSBackend(PerceptionBackend, ExecutionBackend):
                         el = self._describe(element, role, title, depth, parent_id)
                         elements.append(el)
                         self._elements[el.id] = element, role, title
+                        if role in _TEXT:
+                            size = self._attr(element, self._as.kAXNumberOfCharactersAttribute)
+                            if isinstance(size, int) and size >= 0:
+                                self._field_sizes[el.id] = size
                         parent_id = el.id
                 if depth < max_depth and len(elements) < max_elements:
                     for child in self._attr(element, self._as.kAXChildrenAttribute) or []:
@@ -222,10 +237,18 @@ class MacOSBackend(PerceptionBackend, ExecutionBackend):
             except (self._objc_error, AttributeError, LookupError, ValueError, TypeError):
                 return  # a defunct control must not suppress permission errors
 
-        self.remember_window()
+        if same_window:
+            if self._window is None:
+                raise WindowBindingLost("No previous target window.")
+            self.check_foreground()
+        else:
+            self.remember_window()
         if self._window is not None:
+            focus = self.focus_token()
             walk(self._window, 0, None)
             self.check_foreground()
+            if self.focus_token() == focus:
+                self._observed_focus = focus
         return elements
 
     def _focused_app(self, candidate=None):
@@ -277,6 +300,9 @@ class MacOSBackend(PerceptionBackend, ExecutionBackend):
             self._binding is _SWITCH_PENDING
             or self._binding.window != window
             or not self._window_available(window, self._binding.pid)
+            or (self._binding.title is not None and self._attr(
+                window, self._as.kAXTitleAttribute, strict=True
+            ) != self._binding.title)
             or not self._focus_in_window(self.focus_token(), window)
         ):
             raise WindowBindingLost(
@@ -330,18 +356,46 @@ class MacOSBackend(PerceptionBackend, ExecutionBackend):
             raise TargetUnavailable("Window unavailable, minimized or blocked by a dialog.")
         return running, app, window
 
+    def _await_launched_window(self, bundle_id, title, launched):
+        # Wait through app initialization and window restoration. Require the
+        # same foreground window twice. Never activate another process on error.
+        previous = None
+        for _ in range(60):
+            self._pause(.10)
+            if launched.isTerminated():
+                break
+            try:
+                running, app, window = self._select_running_window(bundle_id, title)
+                if (
+                    running.processIdentifier() != launched.processIdentifier()
+                    or running.bundleURL() != launched.bundleURL()
+                ):
+                    break
+                if running.isFinishedLaunching() and self._front_window(app) == window:
+                    if previous == window:
+                        return running, app, window
+                    previous = window
+                    continue
+            except (TargetUnavailable, WindowBindingLost):
+                pass  # No AX window yet, or a transient startup dialog.
+            previous = None
+        raise TargetUnavailable(
+            "App launch requested but no stable, unique foreground window verified. "
+            "Do not relaunch. Inspect the window or dialog first."
+        )
+
     def begin_switch(self):
         """Block stale targets even if arming the stop listener fails."""
         self._window = None
-        self._elements.clear()
+        self.invalidate_observation()
         self._binding = _SWITCH_PENDING
 
-    def switch_app(self, bundle_id: str, title: str = "") -> str:
-        """Activate an existing AX window, never launch an app or synthesize Cmd+Tab."""
+    def switch_app(self, bundle_id: str, title: str = "", *, launch: bool = False) -> str:
+        """Activate a verified AX window. Cold start requires an explicit opt-in."""
         self._check_stop()
         if self._binding is not _SWITCH_PENDING:
             self.begin_switch()
-        if bundle_id == "" and not title:
+        if bundle_id == "" and not title and not launch:
             self._binding = None
             return "Released the selected window. Observe again before input."
         if not bundle_id.strip() or (title and not title.strip()):
@@ -349,16 +403,35 @@ class MacOSBackend(PerceptionBackend, ExecutionBackend):
         if not self._as.AXIsProcessTrusted():
             raise PermissionError(_AX_DENIED)
         api = self._as
-        running, app, window = self._select_running_window(bundle_id, title)
+        launched = None
+        if launch:
+            from .mac_launch import launch_if_needed
+
+            launched = launch_if_needed(bundle_id, self._pause)
+        if launched is None:
+            running, app, window = self._select_running_window(bundle_id, title)
+        else:
+            running, app, window = self._await_launched_window(bundle_id, title, launched)
         expected = self._attr(window, api.kAXTitleAttribute, strict=True)
         if title and title != expected:
             raise TargetUnavailable("Window title changed before activation.")
+        # Approval, app startup and AX enumeration can all take time.
+        # Recheck the actual process and window, even with a matching title.
+        current, _, selected = self._select_running_window(bundle_id, title)
+        if (
+            current.processIdentifier() != running.processIdentifier() or selected != window
+            or self._attr(window, api.kAXTitleAttribute, strict=True) != expected
+        ):
+            raise TargetUnavailable("Application or window changed before activation.")
         self._check_stop()
-        if self._attr(app, api.kAXFocusedWindowAttribute) != window:
+        if launched is None and self._attr(app, api.kAXFocusedWindowAttribute) != window:
             if api.AXUIElementPerformAction(window, api.kAXRaiseAction):
                 raise TargetUnavailable("Cannot raise the selected window.")
         self._check_stop()
-        if self._front_window(app) != window:
+        if launched is None and self._front_window(app) != window:
+            if running.isTerminated() or not self._window_available(window, running.processIdentifier()):
+                raise TargetUnavailable("Window changed before activation.")
+            self._check_stop()
             if api.AXUIElementSetAttributeValue(app, api.kAXFrontmostAttribute, True):
                 raise TargetUnavailable("Cannot bring the selected app to the foreground.")
         # UI activation is asynchronous. Only read back after requesting it once.
@@ -388,9 +461,10 @@ class MacOSBackend(PerceptionBackend, ExecutionBackend):
             ):
                 break
             self._check_stop()
-            self._binding = _WindowBinding(app, window, running.processIdentifier())
+            self._binding = _WindowBinding(app, window, running.processIdentifier(), expected)
             self._window = window
-            return f"Active window {bundle_id} / {expected!r}.{detail} Observe to verify focus."
+            prefix = "Launched. " if launched is not None else ""
+            return f"{prefix}Active window {bundle_id} / {expected!r}.{detail} Observe to verify focus."
         raise TargetUnavailable("Could not verify the foreground window. No input sent.")
 
     def focus_token(self):
@@ -411,13 +485,13 @@ class MacOSBackend(PerceptionBackend, ExecutionBackend):
     def remember_window(self):
         current = self._focused_window()
         if current != self._window:
-            self._elements.clear()
+            self.invalidate_observation()
         self._window = current
 
     def check_foreground(self):
         current = self._focused_window()
         if current is None or (self._window is not None and self._window != current):
-            raise RuntimeError("Foreground window changed or unavailable. Observe again.")
+            raise WindowBindingLost("Foreground window changed or unavailable. Observe again.")
         self._window = current
 
     def capture(self, region=None):
@@ -464,6 +538,10 @@ class MacOSBackend(PerceptionBackend, ExecutionBackend):
             or self._label(control, role) != title
         ):
             raise TargetUnavailable("Control changed or unavailable. Observe again.")
+        if element_id in self._field_sizes and (
+            self._attr(control, self._as.kAXNumberOfCharactersAttribute) != self._field_sizes[element_id]
+        ):
+            raise TargetUnavailable("Field length changed since observation. Inspect the draft.")
         return control
 
     def invoke(self, element_id: str) -> None:
@@ -485,6 +563,8 @@ class MacOSBackend(PerceptionBackend, ExecutionBackend):
                     or self.position() != center
                 ):
                     raise TargetUnavailable("Pointer, focus or control changed. No press.")
+        if self._element(element_id) != control:
+            raise TargetUnavailable("Control changed before press. Observe again.")
         self._check_stop()
         err = self._as.AXUIElementPerformAction(control, "AXPress")
         if err == self._as.kAXErrorActionUnsupported:
@@ -766,16 +846,32 @@ class MacOSBackend(PerceptionBackend, ExecutionBackend):
         if not self.paced:
             self._pause(0.01)
 
+    def require_key_focus(self):
+        """An MCP key must refer to a stable focus from a real observation."""
+        if self._observed_focus is None or self.focus_token() != self._observed_focus:
+            raise TargetUnavailable("Keyboard focus needs a fresh observation.")
+        self.check_foreground()
+
     def press(self, keys: list[str]) -> None:
         if isinstance(keys, str):
             raise TypeError("press expects a list of key names, e.g. ['enter']; got a bare string")
+        self.check_foreground()
+        focus = self.focus_token()
+        if focus is None or (self._observed_focus is not None and self._observed_focus != focus):
+            raise TargetUnavailable("Keyboard focus changed. No key pressed.")
+
+        def verify_key():
+            self.check_foreground()
+            if self.focus_token() != focus or self._secure(focus):
+                raise TargetUnavailable("Keyboard focus changed or protected. No key pressed.")
+            self._check_stop()
+
         keys = [_KEY_ALIASES.get(k, k) for k in keys]
         gui = self._gui
         if not keys or not all(gui.isValidKey(k) for k in keys):
             raise TargetUnavailable("Unknown keyboard key. No keys pressed.")
-        self.check_foreground()
-        self._check_stop()
         if len(keys) == 1 and keys[0] != "tab":
+            verify_key()
             gui.press(keys[0])
             return
 
@@ -805,16 +901,39 @@ class MacOSBackend(PerceptionBackend, ExecutionBackend):
         api.CGEventSetFlags(pair[0], flags)
         api.CGEventSetFlags(pair[1], 0)
         gui.failSafeCheck()
-        self.check_foreground()
-        self._check_stop()
+        verify_key()
         for event in pair:
             api.CGEventPost(api.kCGHIDEventTap, event)
         self._pause(0.05)
 
-    def scroll(self, x: int, y: int, amount: int) -> None:
+    def scroll_target(self, action, view, observation):
+        from ..targeting import _visual_point
+
+        point = action.x, action.y
+
+        def verify_target():
+            if action.element_id:
+                actual = self.control_point(action.element_id, point)
+            else:
+                hits = [t for t in observation.targets
+                        if t.center == point and t.label == action.target]
+                if len(hits) != 1:
+                    raise TargetUnavailable("No unique observed scroll target.")
+                actual = _visual_point(view, hits[0])
+            if actual != point:
+                raise TargetUnavailable("Scroll target moved. No scroll.")
+
+        self.scroll(*point, action.amount, verify=verify_target)
+
+    def scroll(self, x: int, y: int, amount: int, *, verify=None) -> None:
+        point = x, y
+        identity = self.pointer_identity(point)
+        if verify:
+            verify()
         self.move_to(x, y)
-        self.check_points([(x, y)])
+        if verify:
+            verify()
+        if self.pointer_identity(point) != identity or self.position() != point:
+            raise TargetUnavailable("Pointer, target or focus changed. No scroll.")
         self._check_stop()
-        if self.position() != (x, y):
-            raise RuntimeError("Pointer moved. No scroll.")
         self._gui.scroll(-amount)
