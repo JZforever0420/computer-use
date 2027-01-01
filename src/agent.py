@@ -235,6 +235,21 @@ class Agent:
                 if pending:
                     self.pointer_guard.check(self.backend)
                     self._wait(0)
+                    # A new hover starts only after verifying the old landing.
+                    # A blocked move or an unsupported AXPress can leave the
+                    # pointer at the new target, invalidating the old anchor.
+                    destination = None
+                    if action.kind == "click":
+                        destination = (action.x, action.y)
+                    elif action.kind == "invoke_element" and (
+                        getattr(self.backend, "moves_pointer_on_invoke", False) is True
+                    ):
+                        x, y, w, h = el.bounds
+                        if min(w, h) > 0:
+                            destination = x + w // 2, y + h // 2
+                    if destination is not None and destination != self.pointer_guard.point:
+                        self.pointer_guard.clear()
+                        pending = False
                 if action.kind in ("click", "move") and hasattr(self.backend, "move_to"):
                     record.feedback = point_and_verify(
                         self.view,

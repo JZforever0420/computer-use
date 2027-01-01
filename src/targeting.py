@@ -76,6 +76,21 @@ def _visual_point(view, target):
     return hits[0]
 
 
+def _click_target(identity):
+    """Ignore keyboard focus gained on the first click, retaining window and hit identity."""
+    if isinstance(identity, dict):
+        return {k: v for k, v in identity.items() if k != "focus"}
+    if isinstance(identity, tuple) and len(identity) == 4:
+        point, native, hit, _focus = identity
+        # Windows also stores hwndFocus in _gui_focus. Keep capture, menus and flags.
+        if isinstance(native, tuple) and len(native) == 12:
+            gui = native[-1]
+            if isinstance(gui, tuple) and len(gui) == 5:
+                native = (*native[:-1], gui[1:])
+        return point, native, hit
+    return identity
+
+
 def point_and_verify(
     view,
     point,
@@ -177,12 +192,15 @@ def point_and_verify(
                 for index in range(count):
                     if index:
                         wait(0.055)
-                        # The first click can legitimately focus its target.
-                        # Recheck visibility and the foreground on each press.
-                        if hasattr(backend, "check_foreground"):
-                            backend.check_foreground()
-                        if hasattr(backend, "check_points"):
-                            backend.check_points([point], "")
+                        # pointer_identity also rechecks the foreground and occlusion.
+                        current = pointer_identity(backend, point)
+                        if index == 1:
+                            changed = _click_target(current) != _click_target(identity)
+                        else:
+                            changed = current != identity
+                        if changed:
+                            raise RuntimeError("Partial gesture. Target changed. Do not replay.")
+                        identity = current
                         wait(0)
                         if backend.position() != point:
                             raise RuntimeError("Partial gesture. Pointer moved. Do not replay.")

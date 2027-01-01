@@ -104,7 +104,12 @@ def resolve(
         return Action(kind="type", text=text, element_id=item.id)
     if kind not in TARGETED:
         if target:
-            raise ValueError("Use set_value to fill a target. type acts on current focus.")
+            if kind == "key":
+                raise ValueError(
+                    "key acts on the current focus. Verify the intended focus first, "
+                    "then omit target and pass one chord in keys."
+                )
+            raise ValueError("For wait, omit target and specify seconds.")
         return Action(kind=kind, text=text, keys=keys, seconds=seconds)
     if not target.strip():
         raise ValueError("Provide target as a ref or an exact visible name.")

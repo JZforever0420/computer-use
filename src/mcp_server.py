@@ -279,10 +279,11 @@ def act(
     Pointer moves are smooth by default. Mac click includes smooth motion,
     hover and a verified press. REPLAN means reconsider using fresh evidence,
     not a request for manual approval. Do not replay an uncertain action.
-    set_value replaces the whole field in one operation. key takes one chord
-    in keys (e.g. ["command","f"] on macOS), scroll takes target and amount,
-    wait takes seconds. window guards a title fragment or ref. check looks for
-    a label. Changed controls are fresh observations with usable refs. verify reports
+    set_value replaces the whole field in one operation. For key, verify focus,
+    omit target and pass one chord in keys (e.g. ["command","f"] on macOS).
+    scroll takes target and amount. wait takes seconds. window guards a title
+    fragment or ref. check looks for a label. Changed controls are fresh
+    observations with usable refs. verify reports
     pixel changes. expect_label checks an exact label
     in expect_region [x,y,w,h]. force requires explicit approval.
     """
@@ -416,7 +417,7 @@ def act(
                         "explicitly approved this exact action and target may act use force. "
                         "Otherwise ask for confirmation."
                     )
-                _snapshot = Observation()
+                _reset_snapshot(agent)
                 if agent._stop_reason():
                     progress = f" completed={index}/{len(buttons)}." if buttons else ""
                     return f"STOPPED: {record.error}.{progress} Wait for the user's instruction."
@@ -437,7 +438,9 @@ def act(
         if action.kind in ("set_value", "invoke_element"):
             origin = next((e for e in _snapshot.elements if e.id == action.element_id), None)
         if action.kind not in ("move", "wait"):
-            _snapshot = Observation()
+            # Drop the backend focus token too. A new observation or post-click
+            # readback can establish the next keyboard target.
+            _reset_snapshot(agent)
         result = (
             f"executed: {action.kind}"
             if not buttons
