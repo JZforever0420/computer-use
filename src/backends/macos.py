@@ -100,6 +100,7 @@ class MacOSBackend(PerceptionBackend, ExecutionBackend):
         self._binding = None
         self._observed_focus = None
         self._field_sizes: dict[str, int] = {}
+        self._selections: dict[str, tuple[int, int]] = {}
         self._elements: dict[str, tuple[object, str, str]] = {}
         self.stop_check = None
         self.paced = True
@@ -203,6 +204,7 @@ class MacOSBackend(PerceptionBackend, ExecutionBackend):
     def invalidate_observation(self):
         self._elements.clear()
         self._field_sizes.clear()
+        self._selections.clear()
         self._observed_focus = None
 
     def snapshot(
@@ -228,6 +230,10 @@ class MacOSBackend(PerceptionBackend, ExecutionBackend):
                             size = self._attr(element, self._as.kAXNumberOfCharactersAttribute)
                             if isinstance(size, int) and size >= 0:
                                 self._field_sizes[el.id] = size
+                            if el.focused:
+                                selection = self._selection(element)
+                                if selection is not None:
+                                    self._selections[el.id] = selection
                         parent_id = el.id
                 if depth < max_depth and len(elements) < max_elements:
                     for child in self._attr(element, self._as.kAXChildrenAttribute) or []:
@@ -544,16 +550,20 @@ class MacOSBackend(PerceptionBackend, ExecutionBackend):
             raise TargetUnavailable("Field length changed since observation. Inspect the draft.")
         return control
 
-    def invoke(self, element_id: str) -> None:
+    @property
+    def moves_pointer_on_invoke(self) -> bool:
+        return self.paced
+
+    def _prepare_press(self, element_id: str):
         control = self._element(element_id)
-        if self.paced:
-            # AXPress does not move the pointer. Hover first when there are
-            # usable bounds, then verify ownership again before the single press.
-            x, y, w, h = self._bounds(control)
-            if min(w, h) > 0:
-                center = x + w // 2, y + h // 2
-                if self.control_point(element_id, center) != center:
-                    raise TargetUnavailable("Control moved before hover. Observe again.")
+        # Hit-test even without animation. An AXPress could otherwise reach
+        # through an unrelated non-activating window covering the target.
+        x, y, w, h = self._bounds(control)
+        if min(w, h) > 0:
+            center = x + w // 2, y + h // 2
+            if self.control_point(element_id, center) != center:
+                raise TargetUnavailable("Control moved before hover. Observe again.")
+            if self.paced:
                 focus = self.focus_token()
                 self.move_to(*center)
                 self._pause(0.085)
@@ -566,6 +576,17 @@ class MacOSBackend(PerceptionBackend, ExecutionBackend):
         if self._element(element_id) != control:
             raise TargetUnavailable("Control changed before press. Observe again.")
         self._check_stop()
+        return control
+
+    def invoke(self, element_id: str) -> None:
+        # A failed hover has moved at most the pointer. Never classify an error
+        # from AXPress itself as safe to retry, even if the window changed.
+        try:
+            control = self._prepare_press(element_id)
+        except TargetUnavailable:
+            raise
+        except RuntimeError as exc:
+            raise TargetUnavailable(f"No press sent. {exc}") from exc
         err = self._as.AXUIElementPerformAction(control, "AXPress")
         if err == self._as.kAXErrorActionUnsupported:
             raise PointerRequired("No AXPress action; verify a pointer click.")
@@ -758,6 +779,17 @@ class MacOSBackend(PerceptionBackend, ExecutionBackend):
             raise RuntimeError("Pointer moved. No click.")
         self.click_current()
 
+    def _selection(self, control) -> tuple[int, int] | None:
+        """AX reports UTF-16 offsets. Never read selected text to track the caret."""
+        api = self._as
+        value = self._attr(control, api.kAXSelectedTextRangeAttribute)
+        if value is None:
+            return None
+        ok, span = api.AXValueGetValue(value, api.kAXValueCFRangeType, None)
+        if ok and span[0] >= 0 and span[1] >= 0:
+            return int(span[0]), int(span[1])
+        return None
+
     def _field_text(self, control):
         if self._secure(control):
             return None
@@ -774,9 +806,18 @@ class MacOSBackend(PerceptionBackend, ExecutionBackend):
         for delay in (0.03, 0.08, 0.16):
             self._pause(delay)
             self.check_foreground()
-            if matches_edit(before, self._field_text(control), text, replace):
+            after = self._field_text(control)
+            if matches_edit(before, after, text, replace):
                 return "verified by field readback"
-        return "input sent, readback unconfirmed. Inspect the field before any retry."
+        # Replacement needs only the final value. Insertion also needs a baseline.
+        if after is None or (not replace and before is None):
+            return "input sent, readback unconfirmed. Inspect the field. Do not replay."
+        if replace:
+            raise RuntimeError("Field readback mismatch after replacement. Do not replay.")
+        if normalize_lines(before) == normalize_lines(after):
+            # Replacing a selection with identical text leaves no observable change.
+            raise RuntimeError("Field readback unchanged. Insertion unverified.")
+        raise RuntimeError("Field readback mismatch after insertion.")
 
     def type_text(self, text: str, element_id: str | None = None) -> str:
         control = self._element(element_id) if element_id else self.focus_token()
@@ -792,6 +833,9 @@ class MacOSBackend(PerceptionBackend, ExecutionBackend):
         if not text:
             raise TargetUnavailable("Empty input. Selection left unchanged.")
         before = self._field_text(control)
+        expected = self._selections.get(element_id)
+        if expected is None:
+            expected = self._selection(control)
         selected = self._as.kAXSelectedTextAttribute
         native = self._writable(control, selected)
         steps = typing_steps(text, paced=self.paced, native=native)
@@ -804,11 +848,18 @@ class MacOSBackend(PerceptionBackend, ExecutionBackend):
                     raise TargetUnavailable("Keyboard focus changed. Observe again.")
                 if not self._enabled(control) or self._secure(control):
                     raise TargetUnavailable("Field unavailable or protected. Input blocked.")
+                if expected is not None and self._selection(control) != expected:
+                    raise TargetUnavailable("Text selection changed. Inspect the insertion point.")
                 if native:
                     self._write(control, selected, chunk)
                 else:
                     self._post_text(control, chunk)
                 completed += 1
+                if expected is not None:
+                    expected = (expected[0] + len(chunk.encode("utf-16-le")) // 2, 0)
+                if not native and not self.paced:
+                    # Count both posted events before this interruptible pause.
+                    self._pause(0.01)
             feedback = self._readback(control, text, before, False)
             method = "AX" if native else "Quartz"
             unit = "step" if completed == 1 else "steps"
@@ -843,8 +894,6 @@ class MacOSBackend(PerceptionBackend, ExecutionBackend):
         self._check_stop()
         api.CGEventPost(api.kCGHIDEventTap, down)
         api.CGEventPost(api.kCGHIDEventTap, up)
-        if not self.paced:
-            self._pause(0.01)
 
     def require_key_focus(self):
         """An MCP key must refer to a stable focus from a real observation."""
