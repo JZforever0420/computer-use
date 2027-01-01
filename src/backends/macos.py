@@ -216,6 +216,56 @@ class MacOSBackend(PerceptionBackend, ExecutionBackend):
         self._selections.clear()
         self._observed_focus = None
 
+    def _remember_text(self, control, field):
+        size = self._attr(control, self._as.kAXNumberOfCharactersAttribute)
+        if isinstance(size, int) and size >= 0:
+            self._field_sizes[field.id] = size
+        if field.focused:
+            selection = self._selection(control)
+            if selection is not None:
+                self._selections[field.id] = selection
+
+    def observe_focus(self, expected, *, keyboard_only=False):
+        """A new, value-free AX observation in the selected document only.
+
+        Never called to repair the preconditions of a pending command. Keep
+        the same field length and selection guards as a full observation.
+        """
+        self.invalidate_observation()
+        self._check_stop()
+        self.check_foreground()
+        window = self._window
+        if (not isinstance(self._binding, _WindowBinding) or self._on_sheet(window)
+                or expected is None or self.focus_token() != expected
+                or not self._focus_in_window(expected, window)
+                or self._secure(expected) or not self._enabled(expected)):
+            raise TargetUnavailable("No stable document focus.")
+        role = self._attr(expected, "AXRole", strict=True)
+        if not role or (expected != window and
+                        self._attr(expected, "AXWindow", strict=True) != window):
+            raise TargetUnavailable("Cannot confirm the focused control's owner.")
+        field = None
+        if role in _TEXT and not keyboard_only:
+            if not self._attr(expected, "AXFocused", strict=True):
+                raise TargetUnavailable("Field focus changed.")
+            # Retain the real label for the policy and _element check, never
+            # include it or the field value in unsolicited feedback.
+            label = self._label(expected, role)
+            field = Element(id=f"e{next(self._ids)}", role=role, name=label,
+                            focused=True, bounds=self._bounds(expected))
+            self._remember_text(expected, field)
+        self.check_foreground()
+        self._check_stop()
+        if (self._window != window or self.focus_token() != expected
+                or self._attr(expected, "AXRole", strict=True) != role
+                or self._secure(expected) or not self._enabled(expected)):
+            raise TargetUnavailable("Focus changed during observation.")
+        if field:
+            self._elements[field.id] = expected, role, label
+        self._observed_focus = expected
+        size = self._field_sizes.get(field.id) if field is not None else None
+        return role, field, (size == 0 if size is not None else None)
+
     def snapshot(
         self, *, max_depth: int = 12, max_elements: int = 400, same_window: bool = False
     ) -> list[Element]:
@@ -238,13 +288,7 @@ class MacOSBackend(PerceptionBackend, ExecutionBackend):
                         elements.append(el)
                         self._elements[el.id] = element, role, title
                         if role in _TEXT:
-                            size = self._attr(element, self._as.kAXNumberOfCharactersAttribute)
-                            if isinstance(size, int) and size >= 0:
-                                self._field_sizes[el.id] = size
-                            if el.focused:
-                                selection = self._selection(element)
-                                if selection is not None:
-                                    self._selections[el.id] = selection
+                            self._remember_text(element, el)
                         parent_id = el.id
                 if depth < max_depth and len(elements) < max_elements:
                     for child in self._attr(element, self._as.kAXChildrenAttribute) or []:
@@ -520,7 +564,8 @@ class MacOSBackend(PerceptionBackend, ExecutionBackend):
         self.invalidate_observation()
         self._binding = _SWITCH_PENDING
 
-    def switch_app(self, bundle_id: str, title: str = "", *, launch: bool = False) -> str:
+    def switch_app(self, bundle_id: str, title: str = "", *, launch: bool = False,
+                   focus_observer=None) -> str:
         """Activate a verified AX window. Cold start requires an explicit opt-in."""
         self._check_stop()
         if self._binding is not _SWITCH_PENDING:
@@ -592,7 +637,8 @@ class MacOSBackend(PerceptionBackend, ExecutionBackend):
                 break
             detail = " Attached sheet in front. Inspect its controls." if surface != window else ""
             if (
-                field is not None and self._attr(field, api.kAXWindowAttribute) == window
+                not focus_observer and field is not None
+                and self._attr(field, api.kAXWindowAttribute) == window
                 and self._attr(field, api.kAXRoleAttribute) in _TEXT and not self._secure(field)
             ):
                 # AXTextArea contents can be large or private. Only report emptiness.
@@ -613,7 +659,12 @@ class MacOSBackend(PerceptionBackend, ExecutionBackend):
             self._last_titles[bundle_id] = expected
             self._window = surface
             prefix = "Launched. " if launched is not None else ""
-            return f"{prefix}Active window {bundle_id} / {expected!r}.{detail} Observe to verify focus."
+            status = f"{prefix}Active window {bundle_id} / {expected!r}.{detail}"
+            # Keep the switched field pinned. In particular, never pair A's
+            # emptiness from activation with B's ref after an autofocus change.
+            if focus_observer:
+                return status + "\n" + focus_observer(field)
+            return status + " Observe to verify focus."
         raise TargetUnavailable("Could not verify the foreground window. No input sent.")
 
     @staticmethod
@@ -1597,7 +1648,7 @@ class MacOSBackend(PerceptionBackend, ExecutionBackend):
         if self._observed_focus is None or self.focus_token() != self._observed_focus:
             raise TargetUnavailable(
                 "Keyboard focus needs a fresh observation. No key sent. "
-                "Call observe(mode='tree') after vision and verify focus."
+                "Check the fresh focus below or use observe(mode='tree')."
             )
         self.check_foreground()
 
