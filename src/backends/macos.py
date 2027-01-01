@@ -1643,6 +1643,16 @@ class MacOSBackend(PerceptionBackend, ExecutionBackend):
                 "Attached sheet. Inspect its current options and choose one explicit control."
             )
 
+    def check_batch_window(self):
+        """Require a selected, unobstructed document, never a sheet or popup."""
+        self.check_foreground()
+        if not isinstance(self._binding, _WindowBinding) or self._window != self._binding.window:
+            raise TargetUnavailable("Select the document with switch_app. Use single actions on dialogs.")
+        from AppKit import NSEvent
+
+        if NSEvent.pressedMouseButtons():
+            raise InterruptedError("Mouse button held. Wait for the user.")
+
     def require_key_focus(self):
         """An MCP key must refer to a stable focus from a real observation."""
         if self._observed_focus is None or self.focus_token() != self._observed_focus:
