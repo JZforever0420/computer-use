@@ -261,3 +261,133 @@ def test_next_frame_only_for_enabled_authorized_frame_drags_or_scrolls(session, 
     assert isinstance(result, str) and result.startswith(("NOT EXECUTED", "BLOCKED"))
     assert not b.clicks
     b.scroll.assert_not_called()
+
+
+@pytest.mark.parametrize("where,change", [
+    ("start", "hit"), ("destination", "hit"), ("start", "appearance"),
+    ("destination", "control labels"),
+])
+def test_refused_drag_shows_hover_in_requested_frame_without_press(session, where, change):
+    b, _, frames, args = session
+    start, end = (-139, 91), (-39, 121)
+    point = start if where == "start" else end
+    args.update(kind="drag", end_point=[130, 55], next_frame=True)
+    pressed = []
+
+    def drag(stop, *, verify):
+        assert b.position() == start and stop == end
+        if change == "hit":
+            original = b.pointer_identity
+            b.pointer_identity = lambda p: {**original(p), "hit": "handle"} if p == point else original(p)
+        elif change == "control labels":
+            b.point_labels = lambda p: ("hover label",) if p == point else ("canvas",)
+        else:
+            b.rendered.paste("lime", (145, 61, 177, 101))
+        verify()
+        pressed.append(stop)
+
+    b.drag_current = Mock(side_effect=drag)
+    message, image = server.act(**args)
+    assert message.startswith(f"NOT EXECUTED: Drag {where} {change} changed")
+    assert "REPLAN" in message and "frame=" + frames.last_id in message
+    assert frames.last_id and frames.last_id != args["frame"]
+    assert frames.map_points(b, frames.last_id, [args["point"], args["end_point"]]) == [start, end]
+    with Image.open(io.BytesIO(image.data)) as png:
+        assert png.size == (160, 80)
+        if change == "appearance":
+            assert png.getpixel((80, 40)) == (0, 255, 0)
+    b.drag_current.assert_called_once()
+    assert not pressed and not b.clicks
+
+
+@pytest.mark.parametrize("change", [
+    "focus", "window", "covered", "takeover", "cancel", "during_image", "not_requested",
+])
+def test_refused_drag_drops_unsafe_or_unrequested_hover(session, change):
+    b, a, frames, args = session
+    args.update(kind="drag", end_point=[130, 55], next_frame=change != "not_requested")
+    identity, capture = b.pointer_identity, b.capture
+    pictures = []
+
+    def after(region):
+        pictures.append(region)
+        image = capture(region)
+        if change == "during_image":
+            b.position_now = (0, 0)
+        return image
+
+    def drag(stop, *, verify):
+        b.target = "handle"
+        try:
+            verify()
+        finally:
+            b.capture = after
+            if change == "window":
+                b.state += 1
+            if change == "focus":
+                b.pointer_identity = lambda p: {**identity(p), "focus": "other"}
+            if change == "covered":
+                b.check_points = Mock(side_effect=RuntimeError("covered"))
+            if change == "takeover":
+                b.position_now = (0, 0)
+            if change == "cancel":
+                a.stop_event.set()
+        pytest.fail("No press expected")
+
+    b.drag_current = Mock(side_effect=drag)
+    result = server.act(**args)
+    assert isinstance(result, str) and "frame=" not in result and not frames.last_id
+    assert result.startswith("STOPPED" if change == "cancel" else "NOT EXECUTED")
+    assert len(pictures) == int(change == "during_image")
+    b.drag_current.assert_called_once()
+    assert not b.clicks
+
+
+@pytest.mark.parametrize("change", ["none", "focus", "takeover", "labels", "stop", "later_hit"])
+def test_drag_probes_each_endpoint_before_pinning_ax_group(session, change):
+    b, a, _, args = session
+    args.update(kind="drag", end_point=[130, 55])
+    start, end = (-139, 91), (-39, 121)
+    queried, settled, pressed = set(), set(), []
+    focus = ["canvas"]
+    b.focus_token = lambda: focus[0]
+    normal = b.pointer_identity
+
+    def labels(point):
+        queried.add(point)
+        return b.labels
+
+    def wait(delay):
+        if delay != 0.04:
+            return
+        settled.update(queried)
+        if end in settled:
+            if change == "focus":
+                focus[0] = "other"
+            if change == "takeover":
+                b.position_now = (1, 1)
+            if change == "labels":
+                b.labels = ("different",)
+            if change == "stop":
+                a.stop_event.set()
+                raise InterruptedError("stopped")
+
+    def identity(point):
+        hit = point if point in settled else "previous group"
+        if change == "later_hit" and b.position() == start:
+            hit = "changed after motion"
+        return {**normal(point), "hit": hit}
+
+    def drag(stop, *, verify):
+        verify()
+        pressed.append(stop)
+
+    b.point_labels, b.pointer_identity, b.drag_current = labels, identity, drag
+    a._wait = wait
+    result = server.act(**args)
+    assert settled == {start, end}
+    assert pressed == ([end] if change == "none" else [])
+    if change in ("focus", "takeover", "labels", "stop"):
+        assert b.position() != start
+    if change != "none":
+        assert result.startswith("STOPPED" if change == "stop" else "NOT EXECUTED")
