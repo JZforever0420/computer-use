@@ -92,7 +92,7 @@ class SafetyPolicy:
             for token in _SENSITIVE_TEXT:
                 if token.lower() in lowered:
                     return RiskAssessment(RiskLevel.HIGH, f"sensitive text contains {token!r}")
-        if action.kind in ("invoke_element", "set_value", "click") and element_name:
+        if action.kind in ("invoke_element", "set_value", "click", "drag") and element_name:
             lowered = element_name.lower()
             for token in _DANGEROUS_NAMES:
                 if token.lower() in lowered:

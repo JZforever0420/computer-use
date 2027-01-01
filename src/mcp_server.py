@@ -6,10 +6,12 @@ import os
 import sys
 import threading
 import time
+from contextlib import contextmanager
 from pathlib import Path
+from typing import Literal
 
-from mcp.server.fastmcp import FastMCP
-from pydantic import StrictInt
+from mcp.server.fastmcp import FastMCP, Image
+from pydantic import StrictBool, StrictInt
 from pydantic.json_schema import SkipJsonSchema
 
 from .agent import Agent
@@ -25,8 +27,11 @@ from .safety import RiskLevel, SafetyPolicy
 from .skill import INSTRUCTIONS, TARGETED, Kind, is_ref, resolve, select
 from .visual import OcrLocator
 
+_KindArg = Literal[Kind, "drag"] if sys.platform == "darwin" else Kind
 _FrameArg = str if sys.platform == "darwin" else SkipJsonSchema[str]
 _PointArg = list[StrictInt] | None if sys.platform == "darwin" else SkipJsonSchema[list[StrictInt] | None]
+_NextFrameArg = StrictBool if sys.platform == "darwin" else SkipJsonSchema[StrictBool]
+_ActResult = str | list[str | Image] if sys.platform == "darwin" else str
 _MAC_VISUAL = ("REPLAN: local matches are hints. Inspect the intended window with vision "
                "and reason over the image. For a clear target use its latest frame, "
                "point=[x,y] in image pixels and target description with act. "
@@ -118,7 +123,48 @@ def _arm(agent):
     if indicator.overlay and agent.overlay is None:
         agent.overlay = create_overlay(indicator.hotkey)
         agent.overlay.start()
+        if sys.platform == "darwin":
+            agent.backend.overlay_pid = agent.overlay.worker_pid
     _armed_until = float("inf")
+
+
+def _mac_finish(agent):
+    """Explicit end of desktop use. A normal MCP result is only one step."""
+    global _armed_until
+    _armed_until = 0.0
+    if agent.overlay:
+        agent.overlay.finish()
+
+
+def _mac_idle(agent):
+    global _armed_until
+    from .overlay_macos import ACTIVITY_TIMEOUT
+
+    if agent._stop_reason():
+        _mac_finish(agent)
+        return
+    if agent.overlay:
+        agent.overlay.activity("等待模型")
+    # The stop key must work while the caller is deciding, too.
+    _armed_until = time.monotonic() + ACTIVITY_TIMEOUT
+    # Esc may race with sending the status to the GUI process.
+    if _stop_event.is_set():
+        _mac_finish(agent)
+
+
+@contextmanager
+def _mac_reading(agent, label):
+    """Only extend an existing interaction. A standalone read needs no hotkey."""
+    global _armed_until
+    if sys.platform != "darwin" or not agent.overlay:
+        yield
+        return
+    _armed_until = float("inf")
+    try:
+        agent.overlay.activity(label, busy=True)
+        yield
+    finally:
+        _mac_idle(agent)
 
 
 def _rename_hint(agent, window: str) -> str:
@@ -254,14 +300,15 @@ def observe(
         return f"cursor @ {landing.point}"
     fragments = tuple(part.strip() for part in query.split("|") if part.strip())
     multi = mode in ("auto", "tree", "both", "ocr") and len(fragments) > 1
-    return _read(
-        agent,
-        mode,
-        fragments if multi else query,
-        limit,
-        tuple(region) if region is not None else None,
-        positions=positions,
-    )
+    with _mac_reading(agent, "观察"):
+        return _read(
+            agent,
+            mode,
+            fragments if multi else query,
+            limit,
+            tuple(region) if region is not None else None,
+            positions=positions,
+        )
 
 
 def _plan_buttons(agent, labels):
@@ -287,13 +334,48 @@ def _plan_buttons(agent, labels):
     return actions
 
 
-@mcp.tool()
+def _mac_next_frame(agent, previous, window, result):
+    """Feedback only. Input already succeeded, even if the image cannot be returned."""
+    from .vision_frames import check_window
+
+    backend = agent.backend
+
+    def guard():
+        agent._wait(0)
+        if not agent.view.enabled or not _config.agent.vision:
+            raise PermissionError("Vision disabled")
+        check_window(backend, previous.identity)
+        if window and not backend.window_matches(window):
+            raise RuntimeError("Window title changed")
+
+    try:
+        agent._wait(0.12)
+        guard()
+        info, data = _mac_frames.capture(
+            backend, region=previous.bounds, max_side=max(previous.size), hints=False
+        )
+        current = _mac_frames._current(backend, _mac_frames.last_id)
+        if (current.identity != previous.identity or current.bounds != previous.bounds
+                or current.size != previous.size):
+            raise RuntimeError("Frame changed")
+        guard()
+        info += " Use observe(mode='tree') before keyboard shortcuts to confirm focus."
+        return [result + "\n" + info, Image(data=data, format="png")]
+    except Exception as exc:
+        _mac_frames.clear()
+        advice = ("STOPPED: wait for user instruction."
+                  if isinstance(exc, InterruptedError) or agent._stop_reason()
+                  else "Inspect the original window before continuing.")
+        return result + "\nNo image returned. Do not replay. " + advice
+
+
+@mcp.tool(structured_output=False if sys.platform == "darwin" else None)
 def act(
     action_json: SkipJsonSchema[Action | str | None] = None,
     force: bool = False,
     verify: bool = False,
     *,
-    kind: Kind | None = None,
+    kind: _KindArg | None = None,
     target: str = "",
     text: str | None = None,
     keys: list[str] | None = None,
@@ -307,8 +389,10 @@ def act(
     expect_region: list[int] | None = None,
     frame: _FrameArg = "",
     point: _PointArg = None,
+    end_point: _PointArg = None,
+    next_frame: _NextFrameArg = False,
     control_name: _FrameArg = "",
-) -> str:
+) -> _ActResult:
     """Computer Use 操作电脑、点击、输入、滚动、等待或按快捷键。click or move by exact target name
     or current ref. Optional click gesture: right, middle, double or triple. buttons
     batches 2..12 names on one fixed panel. On Mac prefer target=exact button
@@ -320,12 +404,18 @@ def act(
     Pointer moves are smooth by default. Mac click includes smooth motion,
     hover and a verified press. If local recognition is inconclusive on Mac,
     inspect vision and pass kind=click or move, frame, point=[x,y] in the latest
-    image's pixels and a target description. One guarded point per frame.
+    image's pixels and a target description. For a same-window Mac drag use
+    kind=drag, frame, point=[x,y], end_point=[x,y] and target describing both
+    endpoints. One gesture per frame. Inspect the result before continuing.
     REPLAN means reconsider using fresh evidence,
     not a request for manual approval. Do not replay an uncertain action.
     set_value replaces the whole field in one operation. For key, verify focus,
     omit target and pass one chord in keys (e.g. ["command","f"] on macOS).
-    scroll takes target and amount. wait takes seconds. window guards a title
+    scroll takes target and amount. On Mac a frame point on the visible pane
+    also works for scroll, with positive amount down, negative up.
+    For Mac frame drag or scroll, next_frame=true returns a fresh usable frame
+    of the same area with the result. Inspect that image before the next action.
+    wait takes seconds. window guards a title
     fragment or ref. check looks for a label. Changed controls are fresh
     observations with usable refs. verify reports
     pixel changes. expect_label checks an exact label
@@ -337,6 +427,8 @@ def act(
         return f"STOPPED: {reason}. Wait for the user's instruction."
     if _interaction and _interaction.mouse.held:
         return "Finish the active gesture with gesture(action='up')."
+    if next_frame and (sys.platform != "darwin" or not frame or kind not in ("drag", "scroll")):
+        return "NOT EXECUTED: next_frame requires a Mac frame drag or scroll."
     if verify and not agent.view.enabled:
         return "Visual feedback is disabled. Retry without verify."
     if window.strip() and not agent.backend.window_matches(window.strip()):
@@ -358,19 +450,25 @@ def act(
     if sys.platform == "darwin" and hasattr(agent.backend, "observed_surface"):
         previous_surface = agent.backend.observed_surface()
     frame_target = None
-    if frame or point is not None:
+    previous_frame = None
+    if frame or point is not None or end_point is not None or kind == "drag":
         if sys.platform != "darwin" or _mac_frames is None:
             return "NOT EXECUTED: this action requires a Mac vision frame."
         if (not frame or point is None or buttons is not None or action_json is not None
-                or text is not None or keys or amount or gesture or force or seconds != 1
+                or text is not None or keys or (amount and kind != "scroll")
+                or gesture or force or seconds != 1
                 or expect_label or expect_region is not None or is_ref(target.strip())):
             return _mac_replan(agent, "NOT EXECUTED: do not combine a frame point with "
                                "a ref, gesture, force, other input or an OCR guard.", window)
         from .macos_tools import frame_action
 
         try:
+            if next_frame:
+                if not agent.view.enabled or not _config.agent.vision:
+                    return "NOT EXECUTED: image capture disabled."
+                previous_frame = _mac_frames._current(agent.backend, frame)
             action, frame_target = frame_action(
-                agent, _mac_frames, frame, point, kind, target
+                agent, _mac_frames, frame, point, kind, target, end_point, amount
             )
         except (RuntimeError, OSError, ValueError, TypeError) as exc:
             return _mac_replan(agent, f"NOT EXECUTED: {exc} Inspect a new vision frame.", window)
@@ -455,6 +553,8 @@ def act(
     if not quiet_wait:
         _arm(agent)
     try:
+        if sys.platform == "darwin" and agent.overlay:
+            agent.overlay.activity("核对目标", busy=True)
         if window.strip() and not agent.backend.window_matches(window.strip()):
             return _mac_replan(
                 agent, "NOT EXECUTED: Foreground changed during lookup.", window, refresh=False
@@ -480,6 +580,10 @@ def act(
         before = agent.backend.capture() if verify else None
         expired_frame = ""
         if _mac_frames and actions[0].kind != "wait":
+            try:
+                _mac_frames.check_deletion(agent.backend, actions[0])
+            except TargetUnavailable as exc:
+                return _mac_replan(agent, f"NOT EXECUTED: {exc}", window, refresh=False)
             _mac_frames.clear()
         if _interaction and actions[0].kind != "wait":
             # A failed lookup produced no input. Keep a valid frame for a visual alternative.
@@ -521,6 +625,8 @@ def act(
                         "input. Do not replay.", window
                     )
                 return _mac_replan(agent, f"FAILED: {record.error}", window)
+        if _mac_frames:
+            _mac_frames.after_input(action, frame_target)
         origin = None
         if action.kind in ("set_value", "invoke_element"):
             origin = next((e for e in _snapshot.elements if e.id == action.element_id), None)
@@ -535,6 +641,9 @@ def act(
         )
         if record.feedback:
             result += " " + record.feedback
+        if frame_target and action.kind == "click":
+            result += (" Click only. A style panel does not identify the selection. "
+                       "Before Delete, check selection handles with vision then observe focus.")
         if sys.platform == "darwin" and action.kind == "type":
             result += " Refs expired. Do not retype. For further input, observe again and send only the remaining text in one type call."
             if "readback unconfirmed" in result:
@@ -569,9 +678,13 @@ def act(
                 result += f"\nCheck unavailable: {exc}. Do not repeat the action blindly."
                 if sys.platform == "darwin":
                     return _mac_replan(agent, result, window, refresh=False)
+        if previous_frame is not None:
+            return _mac_next_frame(agent, previous_frame, window.strip(), result)
         return result + _rename_hint(agent, window)
     finally:
-        if not quiet_wait:
+        if not quiet_wait and sys.platform == "darwin":
+            _mac_idle(agent)
+        elif not quiet_wait:
             _armed_until = time.monotonic() + 1.35
             if agent.overlay:
                 agent.overlay.dismiss(0 if _stop_event.is_set() else 1.35)
@@ -621,7 +734,8 @@ elif sys.platform == "darwin":
     from .macos_tools import register
 
     _mac_frames = register(
-        mcp, lambda: _get_agent(), _reset_snapshot, _config, arm=_arm_cross, disarm=_disarm
+        mcp, lambda: _get_agent(), _reset_snapshot, _config, arm=_arm_cross, disarm=_mac_idle,
+        reading=_mac_reading, finish=_mac_finish,
     )
 
 

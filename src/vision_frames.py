@@ -173,8 +173,9 @@ class _Frame:
 
 
 class VisionFrames:
-    def __init__(self, *, ttl=120.0, clock=time.monotonic, fingerprint=None):
+    def __init__(self, *, ttl=120.0, clock=time.monotonic, fingerprint=None, image_hint=None):
         self._fingerprint = fingerprint
+        self._image_hint = image_hint
         self._clock = clock
         self._ttl = ttl
         self._frame: _Frame | None = None
@@ -250,6 +251,14 @@ class VisionFrames:
             if track:
                 thumb, low, high = track
                 text += f"\nTrack detected. Thumb {thumb}, travel {low} to {high}. Optional drag with track_fraction=0..1 if consistent with the image."
+        if self._image_hint is not None:
+            # Measure before grid labels and after resizing. Optional hints must
+            # never suppress the raw image or change the points the model chose.
+            try:
+                if hint := self._image_hint(image):
+                    text += "\n" + hint
+            except Exception:
+                pass
         if grid:
             text += "\n" + _grid(image)
         with io.BytesIO() as buf:

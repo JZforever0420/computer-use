@@ -135,6 +135,7 @@ class Agent:
             "key": "按键",
             "click": "点击",
             "move": "定位",
+            "drag": "拖动",
             "wait": "等待",
             "scroll": "滚动",
         }
@@ -144,7 +145,7 @@ class Agent:
             self.overlay.cursor(x + w // 2, y + h // 2)
             self.overlay.highlight(el.bounds, el.name)
             self._wait(0.16)
-        elif action.kind in ("click", "move", "scroll"):
+        elif action.kind in ("click", "move", "drag", "scroll"):
             self.overlay.cursor(action.x, action.y)
             self._wait(0.16)
 
@@ -185,6 +186,12 @@ class Agent:
                 self.pointer_guard.clear()
             if reason := self._stop_reason():
                 raise InterruptedError(reason)
+            if action.kind == "drag" and (
+                frame_target is None or frame_target.destination is None or force
+                or frame_target.center != (action.x, action.y)
+                or not hasattr(self.backend, "drag_current")
+            ):
+                raise TargetUnavailable("Drag requires two verified Mac frame points.")
             if require_target and action.kind == "click" and target is None:
                 raise TargetUnavailable(
                     "No observed target at the proposed point. No click. Inspect another view or control."
@@ -244,7 +251,9 @@ class Agent:
                     # A blocked move or an unsupported AXPress can leave the
                     # pointer at the new target, invalidating the old anchor.
                     destination = None
-                    if action.kind == "click":
+                    if action.kind in ("click", "drag") or (
+                        action.kind == "scroll" and frame_target is not None
+                    ):
                         destination = (action.x, action.y)
                     elif action.kind == "invoke_element" and (
                         getattr(self.backend, "moves_pointer_on_invoke", False) is True
@@ -255,7 +264,32 @@ class Agent:
                     if destination is not None and destination != self.pointer_guard.point:
                         self.pointer_guard.clear()
                         pending = False
-                if action.kind in ("click", "move") and hasattr(self.backend, "move_to"):
+                if action.kind == "scroll" and frame_target is not None:
+                    dispatched = True
+                    self.backend.scroll(
+                        action.x, action.y, action.amount,
+                        verify=lambda: frame_target.verify(self.backend, (action.x, action.y)),
+                    )
+                elif action.kind == "drag":
+                    start = frame_target.center
+                    destination = frame_target.destination
+                    if not pending:
+                        self.backend.move_to(*start)
+                        self._wait(0.085)
+
+                    def verify_drag():
+                        destination.verify(self.backend, destination.center)
+                        frame_target.verify(self.backend, start)
+                        if self.backend.position() != start:
+                            raise TargetUnavailable("Pointer moved before drag. No press.")
+                        self._wait(0)
+                        before_press()
+
+                    self.backend.drag_current(destination.center, verify=verify_drag)
+                    if self.overlay:
+                        self.overlay.ripple(*destination.center)
+                    record.feedback = "Released. Inspect the actual placement in a fresh image before continuing."
+                elif action.kind in ("click", "move") and hasattr(self.backend, "move_to"):
                     record.feedback = point_and_verify(
                         self.view,
                         (action.x, action.y),
@@ -310,7 +344,7 @@ class Agent:
                     self.pointer_guard.clear()
             record.ok = True
         except Exception as exc:  # noqa: BLE001 - backend errors must reach the audit log
-            if action.kind == "move":
+            if action.kind in ("move", "drag"):
                 self.pointer_guard.clear()
             record.error = str(exc)
             if isinstance(exc, TargetUnavailable):

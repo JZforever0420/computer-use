@@ -50,6 +50,7 @@ ActionKind = Literal[
     "invoke_element",  # press / activate a tree element by id (preferred)
     "set_value",  # set text of an editable element by id
     "move",  # verify a hover target without clicking
+    "drag",  # one same-window drag, only with a guarded pair of frame points
     "click",  # coordinate fallback
     "type",  # type text at current focus
     "key",  # press keys, e.g. ["ctrl", "l"] or ["enter"]
@@ -86,7 +87,7 @@ class Action(BaseModel):
             raise ValueError("gesture is only valid for click actions")
         if self.kind in ("invoke_element", "set_value") and not self.element_id:
             raise ValueError("element_id is required")
-        if self.kind in ("click", "move", "scroll") and (self.x is None or self.y is None):
+        if self.kind in ("click", "move", "drag", "scroll") and (self.x is None or self.y is None):
             raise ValueError("x and y are required")
         if self.kind in ("type", "set_value") and self.text is None:
             raise ValueError("text is required")

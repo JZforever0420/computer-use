@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from contextlib import nullcontext
+from dataclasses import dataclass, replace
 from hashlib import blake2s
 from typing import Literal
 
@@ -17,6 +18,103 @@ from .perception import compact_tree, merge_button_labels
 from .vision_frames import VisionFrames, check_window
 
 Permission = Literal["accessibility", "screen_recording", "input_monitoring"]
+
+
+def _icon_rows(image):
+    """Estimate centers of aligned icon rows, in the *returned* image only.
+
+    Include monochrome outlines that a saturation-based grid will miss. Never
+    snap coordinates, infer semantics or decide what is safe to click here.
+    """
+    import cv2
+    import numpy as np
+    from statistics import median
+
+    if min(image.size) < 48:
+        return ""
+    gray = cv2.cvtColor(np.asarray(image), cv2.COLOR_RGB2GRAY)
+    # Detect both ink on light panels and outlines on dark panels.
+    rows = []
+    for mode in (cv2.THRESH_BINARY_INV, cv2.THRESH_BINARY):
+        _, mask = cv2.threshold(gray, 146, 255, mode)
+        contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        points = sorted(
+            (y + h // 2, x + w // 2) for x, y, w, h in map(cv2.boundingRect, contours)
+            if 13 <= w <= 56 and 10 <= h <= 56 and max(w, h) <= 3 * min(w, h)
+        )
+        if len(points) > 1500:
+            continue
+        bands = []
+        for y, x in points:
+            if not bands or y - bands[-1][0][0] > 3:
+                bands.append([])
+            bands[-1].append((y, x))
+        for band in bands:
+            line = []
+            for y, x in sorted(band, key=lambda p: p[1]):
+                if line and x - line[-1][1] > 88:
+                    line = []
+                line.append((y, x))
+                if len(line) == 3:
+                    rows.append(line)
+    # Reject isolated text or toolbar fragments. Require repeated alignment
+    # with two nearby rows and report only measured centers (no extrapolation).
+    if len(rows) > 150:
+        return ""
+    rows = sorted((round(median(y for y, _ in row)), [x for _, x in row[:14]]) for row in rows)
+    hints = []
+    for y, xs in rows:
+        aligned = sum(
+            sum(any(abs(x - u) <= 3 for u in other) for x in xs) >= 3
+            for v, other in rows if 12 <= abs(v - y) <= 132
+        )
+        if aligned >= 2:
+            hints.append(f"y={y} x=" + ",".join(map(str, xs)))
+            if len(hints) == 20:
+                break
+    if not hints:
+        return ""
+    return ("Possible icon centers in THIS image, by row (some missing). "
+            "Check visually. Use [x,y] directly without scaling.\n" + "\n".join(hints))
+
+
+def _visual_hints(image):
+    """Give the caller geometry for light fills and closed outlines, never labels."""
+    import cv2
+    import numpy as np
+
+    icons = _icon_rows(image)
+    if min(image.size) < 48:
+        return icons
+    rgb = np.asarray(image)
+    # A saturation threshold alone misses pale flowchart nodes. Also look for
+    # closed, unfilled shapes. Skip very busy photographs and clipped panels.
+    r, g, b = cv2.split(rgb)
+    spread = cv2.max(cv2.max(r, g), b) - cv2.min(cv2.min(r, g), b)
+    gray = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY)
+    boxes = []
+    for mask in (cv2.compare(spread, 18, cv2.CMP_GE), cv2.compare(gray, 150, cv2.CMP_LT)):
+        contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        if len(contours) > 5000:
+            continue
+        for contour in contours:
+            x, y, w, h = cv2.boundingRect(contour)
+            if (min(w, h) < 22 or max(w, h) < 42 or max(w, h) > 9 * min(w, h)
+                    or w * h > image.width * image.height / 3
+                    or not (0 < x < image.width - w and 0 < y < image.height - h)
+                    or cv2.contourArea(contour) < w * h * 0.4):
+                continue
+            if not any(abs(x - u) + abs(y - v) + abs(w - a) + abs(h - b) < 12
+                       for u, v, a, b in boxes):
+                boxes.append((x, y, w, h))
+            if len(boxes) > 18:
+                return icons
+    if not boxes:
+        return icons
+    geometry = "Possible shapes or panels in THIS image. Check visually. Center [x,y], bounds L,T,R,B:"
+    for x, y, w, h in sorted(boxes, key=lambda z: (z[1], z[0])):
+        geometry += f"\n[{x+w//2},{y+h//2}] {x},{y},{x+w-1},{y+h-1}"
+    return "\n".join(filter(None, (icons, geometry)))
 
 
 def _tiles(image, near=None):
@@ -37,6 +135,48 @@ def _tiles(image, near=None):
     }
 
 
+class _MacFrames(VisionFrames):
+    # A canvas can expose identical AX focus and style controls for a node
+    # and its connector. A successful click proves neither selection.
+    pending_click = None
+
+    def after_input(self, action, target):
+        if action.kind == "click" and target is not None:
+            self.pending_click = (target.window, target.center)
+        elif action.kind not in ("move", "wait", "scroll"):
+            self.pending_click = None
+
+    def check_deletion(self, backend, action):
+        if not self.pending_click or action.kind != "key":
+            return
+        if len(action.keys) != 1 or action.keys[0].lower() not in ("delete", "del", "backspace"):
+            return
+        identity, point = self.pending_click
+        message = (
+            "No key sent. A style panel does not prove which object is selected. "
+            "Use vision to inspect the selection around the last click, then "
+            "observe(mode='tree') for focus. Reconsider before deleting."
+        )
+        try:
+            state = self._current(backend, self.last_id)
+            left, top, w, h = state.bounds
+            x, y = point[0] - left, point[1] - top
+            if (identity != state.identity or not state.tiles
+                    or min(*state.size, w, h) < 32 or not (0 <= x < w and 0 <= y < h)):
+                raise TargetUnavailable(message)
+            hit = pointer_identity(backend, point)
+            image, origin = backend.capture(state.bounds)
+            check_window(backend, identity)
+            if ((*origin, *image.size) != state.bounds
+                    or hit != pointer_identity(backend, point)):
+                raise TargetUnavailable(message)
+            local = _tiles(image, (x, y))
+            if not local or any(state.tiles.get(k) != digest for k, digest in local.items()):
+                raise TargetUnavailable(message)
+        except (RuntimeError, OSError, ValueError) as exc:
+            raise TargetUnavailable(message) from exc
+
+
 @dataclass(frozen=True, repr=False)
 class _FramePoint:
     label: str
@@ -45,6 +185,7 @@ class _FramePoint:
     identity: object
     patch: object
     labels: tuple
+    destination: _FramePoint | None = None
     source = "frame"
 
     def verify(self, backend, point):
@@ -57,31 +198,44 @@ class _FramePoint:
             raise TargetUnavailable("Image changed during hover. No press. Inspect a new frame.")
 
 
-def frame_action(agent, frames, frame, point, kind, description):
-    """Map one model-selected pixel to a checked target without OCR or image matching."""
+def frame_action(agent, frames, frame, point, kind, description, end_point=None, amount=0):
+    """Verify one click, move, scroll or same-frame drag. Do not infer coordinates using OCR."""
     backend = agent.backend
-    if kind not in ("move", "click") or not description.strip():
-        raise ValueError("Provide click or move and describe the visible target.")
+    if kind not in ("move", "click", "drag", "scroll") or not description.strip():
+        raise ValueError("Provide click, move, scroll or drag and describe the visible target.")
+    if (kind == "scroll") != bool(amount):
+        raise ValueError("Use a nonzero amount only for scroll.")
+    if (end_point is not None) != (kind == "drag"):
+        raise ValueError("Provide end_point only for a drag, in the same frame.")
     state = frames._current(backend, frame)
-    center, = frames.map_points(backend, frame, [point])
-    identity = pointer_identity(backend, center)
-    # Do not let a benign model description hide a native dangerous button.
-    labels = backend.point_labels(center)
-    patch = _patch(backend, center)
-    if patch is None or not state.tiles:
-        raise TargetUnavailable("Cannot verify this image point.")
+    raw = [point, end_point] if kind == "drag" else [point]
+    centers = frames.map_points(backend, frame, raw)
+    if len(set(centers)) != len(raw):
+        raise ValueError("Choose two distinct points for a drag.")
+    targets = []
+    for center in centers:
+        identity = pointer_identity(backend, center)
+        # A harmless description must not obscure a dangerous native label at either end.
+        labels = backend.point_labels(center)
+        patch = _patch(backend, center)
+        if patch is None or not state.tiles:
+            raise TargetUnavailable("Cannot verify this image point.")
+        targets.append(_FramePoint(" ".join(labels), center, state.identity, identity, patch, labels))
     image, origin = backend.capture(state.bounds)
     check_window(backend, state.identity)
     if (*origin, *image.size) != state.bounds:
         raise TargetUnavailable("Frame geometry changed.")
-    current = _tiles(image, (center[0] - origin[0], center[1] - origin[1]))
-    if not current or any(state.tiles.get(k) != v for k, v in current.items()):
-        raise TargetUnavailable("Point changed since the image. Inspect a new frame.")
-    if pointer_identity(backend, center) != identity:
-        raise TargetUnavailable("Pointer target changed before motion.")
+    for item in targets:
+        x, y = item.center
+        current = _tiles(image, (x - origin[0], y - origin[1]))
+        if not current or any(state.tiles.get(k) != v for k, v in current.items()):
+            raise TargetUnavailable("Point changed since the image. Inspect a new frame.")
+        if pointer_identity(backend, item.center) != item.identity:
+            raise TargetUnavailable("Pointer target changed before motion.")
     frames._current(backend, frame)
-    target = _FramePoint(" ".join([description, *labels]), center, state.identity, identity, patch, labels)
-    return Action(kind=kind, x=center[0], y=center[1]), target
+    label = " ".join([description, *(item.label for item in targets)]).strip()
+    start = replace(targets[0], label=label, destination=targets[1] if kind == "drag" else None)
+    return Action(kind=kind, x=start.center[0], y=start.center[1], amount=amount), start
 
 
 def with_progress(backend, result):
@@ -193,12 +347,20 @@ def refresh_controls(agent, window):
     )
 
 
-def register(mcp, get_agent, reset_snapshot, config, *, arm=None, disarm=None):
-    frames = VisionFrames(fingerprint=_tiles)
+def register(
+    mcp, get_agent, reset_snapshot, config, *, arm=None, disarm=None, reading=None, finish=None,
+):
+    frames = _MacFrames(fingerprint=_tiles, image_hint=_visual_hints)
 
     @mcp.tool()
-    def switch_app(bundle_id: str, title: str = "", launch: StrictBool = False) -> str:
+    def switch_app(
+        bundle_id: str, title: str = "", launch: StrictBool = False,
+        position: Literal["left", "right", "center", "restore"] | None = None,
+    ) -> str:
         """打开、启动或切换 Mac 应用。Open an installed Mac app by exact bundle ID.
+        Unknown ID? For a running app, pass its exact display name as bundle_id
+        without launch to find the ID. Include a known filename as title to get
+        a matching full title. Check the hint before selecting. No shell needed.
         To open TextEdit from a cold start use bundle_id="com.apple.TextEdit", launch=true.
         Only set launch=true when asked to open the app. Reuse a running instance.
         Default is switch only. Omit title for a new window with an unknown name.
@@ -206,20 +368,36 @@ def register(mcp, get_agent, reset_snapshot, config, *, arm=None, disarm=None):
         Reselecting without a title or with the same title restores the original
         window identity. Never release to bypass a failed recovery.
         No file paths, URLs, commands, typing or screen capture. Observe before input.
-        A failed switch blocks other windows. Pass an empty bundle_id and no
-        title to release the selection when the task is over.
+        Optional position moves only the already selected front window within its
+        current display. left, right or center preserve size. restore moves it
+        back. This cannot launch an app or manipulate other windows.
+        A failed switch blocks other windows. At task end, call switch_app
+        with bundle_id="" alone to release all selections and end the indicator.
         """
         agent = get_agent()
         if reason := agent._stop_reason():
             return f"STOPPED: {reason}. Wait for the user's instruction."
-        reset_snapshot()
+        if position and (launch or not bundle_id.strip()):
+            return "NOT EXECUTED: position requires a selected app and cannot be combined with launch."
+        if not bundle_id and (title or launch):
+            return 'NOT EXECUTED: use bundle_id="" alone to finish.'
         frames.clear()
         agent.pointer_guard.clear()
         agent.view.reset_window()
-        agent.backend.begin_switch()
+        # A move needs the previous focus token and binding intact until checked.
+        if not position:
+            reset_snapshot()
+            agent.backend.begin_switch()
         try:
             if arm and bundle_id:
                 arm(agent)
+            if not bundle_id:
+                frames.pending_click = None
+                return agent.backend.switch_app("", "")
+            if agent.overlay:
+                agent.overlay.activity("调整窗口" if position else "切换窗口", busy=True)
+            if position:
+                return agent.backend.reposition(position, bundle_id=bundle_id, title=title)
             if launch:
                 return agent.backend.switch_app(bundle_id, title, launch=True)
             return with_progress(agent.backend, agent.backend.switch_app(bundle_id, title))
@@ -231,8 +409,12 @@ def register(mcp, get_agent, reset_snapshot, config, *, arm=None, disarm=None):
                 "Do not repeat a launch or send input to a different window."
             )
         finally:
+            if position:
+                reset_snapshot()
             if disarm and bundle_id:
                 disarm(agent)
+            if finish and not bundle_id:
+                finish(agent)
 
     @mcp.tool()
     def request_access(prompt: Permission | None = None) -> dict[str, bool]:
@@ -266,9 +448,14 @@ def register(mcp, get_agent, reset_snapshot, config, *, arm=None, disarm=None):
         If OCR or the tree misses a visible target, reason over this image.
         Use act(kind="click" or "move", frame=the returned ID, point=[x,y],
         target="visible target description") with this image's pixels.
+        For drag, use kind="drag" and add end_point=[x,y] from this same image.
         No full display capture or screenshot file."""
         agent = get_agent()
         agent._wait(0)
+        with reading(agent, "查看画面") if reading else nullcontext():
+            return capture(agent, window, region, frame, grid, max_side)
+
+    def capture(agent, window, region, frame, grid, max_side):
         if not agent.view.enabled or not config.agent.vision:
             raise ValueError("Image capture disabled")
         backend = agent.backend
@@ -300,7 +487,11 @@ def register(mcp, get_agent, reset_snapshot, config, *, arm=None, disarm=None):
                     "or grid failure call vision again without frame or grid."]
         info += ("\nUse your own judgment. For a visible target missed by local tools, "
                  "act with this frame, image point=[x,y] and target description. "
-                 "One move or single click only. Observe after input.")
+                 "One move, click, scroll (add amount) or same-window drag (add end_point=[x,y]). "
+                 "For small targets try grid=true. Before keys use observe(mode='tree') to verify focus.")
+        if frames.pending_click:
+            info += (" Before deleting a clicked object, verify its selection handles in this "
+                     "image and use observe(mode='tree') to confirm focus.")
         return [info, Image(data=data, format="png")]
 
     return frames

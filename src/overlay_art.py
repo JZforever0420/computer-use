@@ -151,7 +151,7 @@ def _spinner(size: int, frame: int) -> Image.Image:
 
 
 @lru_cache(maxsize=12)
-def _outline(width: int, height: int, scale: float, focus: bool) -> tuple:
+def _outline(width: int, height: int, scale: float, focus: bool, prominent=False) -> tuple:
     """Render outlines as four strips, even around a 4K display or large pane."""
     depth = min(round((9 if focus else 22) * scale), width // 2, height // 2)
     if depth < 1:
@@ -187,7 +187,13 @@ def _outline(width: int, height: int, scale: float, focus: bool) -> tuple:
                 233 * np.clip((1 - offset) * scale + 0.5, 0, 1), 70 * np.exp(-offset / 2)
             )
         else:
-            alpha = 225 * np.exp(-np.maximum(0, dist - 1.1) / 4.6)
+            if prominent:
+                # The first few logical points remain visible against a bright
+                # desktop even during the low phase of the breathing animation.
+                rgba[:, :, :3] = (255, 108, 48)
+                alpha = 253 * np.exp(-np.maximum(0, dist - 4.0) / 6.5)
+            else:
+                alpha = 225 * np.exp(-np.maximum(0, dist - 1.1) / 4.6)
             alpha *= np.clip(dist * scale + 0.5, 0, 1)
         rgba[:, :, 3] = np.rint(alpha)
         img = Image.fromarray(rgba)
@@ -218,6 +224,9 @@ def _ring(radius: int, stroke: int) -> Image.Image:
 
 
 class Scene:
+    prominent_edges = False
+    banner_inset = 0
+
     def __init__(self, hotkey: str = "Esc") -> None:
         self.hotkey = hotkey
         self.text = ""
@@ -273,7 +282,8 @@ class Scene:
         leave = _ease((now - self.until) / FADE)
         alpha = round(255 * enter * (1 - leave))
         glow = 0.80 + 0.18 * math.cos(2 * math.pi * age / 2.6)
-        for i, (x, y, img) in enumerate(_outline(right - left, bottom - top, scale, False)):
+        strips = _outline(right - left, bottom - top, scale, False, self.prominent_edges)
+        for i, (x, y, img) in enumerate(strips):
             yield Layer(f"edge{i}", left + x, top + y, img, round(alpha * glow))
         if self.focus:
             (x, y, w, h), start = self.focus
@@ -306,7 +316,7 @@ class Scene:
         if self.text:
             pill = _pill(scale, self.text, self.hotkey)
             x = (left + right - pill.width) // 2
-            y = top + round(scale * (6 - 13 * (1 - enter + leave)))
+            y = top + self.banner_inset + round(scale * (6 - 13 * (1 - enter + leave)))
             a = alpha
             # Keep controls behind the indicator legible when being targeted.
             if x < cx < x + pill.width and y < cy < y + pill.height:
