@@ -157,7 +157,11 @@ def point_and_verify(
         if backend.position() != point:
             raise RuntimeError("Pointer moved externally. Stopped without clicking.")
         expected = point
-        if target:
+        if target and target.source == "frame":
+            # Only an in-process, single-use target issued by the frame guard.
+            # Never redirect the model's point to nearby OCR text.
+            target.verify(backend, point)
+        elif target:
             expected = (
                 backend.control_point(target.element_id, point)
                 if target.source == "control"

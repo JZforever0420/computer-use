@@ -9,6 +9,7 @@ import time
 from pathlib import Path
 
 from mcp.server.fastmcp import FastMCP
+from pydantic import StrictInt
 from pydantic.json_schema import SkipJsonSchema
 
 from .agent import Agent
@@ -24,6 +25,12 @@ from .safety import RiskLevel, SafetyPolicy
 from .skill import INSTRUCTIONS, TARGETED, Kind, is_ref, resolve, select
 from .visual import OcrLocator
 
+_FrameArg = str if sys.platform == "darwin" else SkipJsonSchema[str]
+_PointArg = list[StrictInt] | None if sys.platform == "darwin" else SkipJsonSchema[list[StrictInt] | None]
+_MAC_VISUAL = ("REPLAN: local matches are hints. Inspect the intended window with vision "
+               "and reason over the image. For a clear target use its latest frame, "
+               "point=[x,y] in image pixels and target description with act. "
+               "Otherwise inspect native controls or zoom. Never replay uncertain input.")
 mcp = FastMCP("computer", instructions=INSTRUCTIONS)
 _config = load_config()
 _agent: Agent | None = None
@@ -128,15 +135,38 @@ def _read(agent, mode="auto", query="", limit=None, region=None, *, positions=Fa
     _snapshot = Observation()
     try:
         _snapshot, text = agent.view.read(mode, query, limit, region, compact=True, positions=positions)
+        if sys.platform == "darwin":
+            from .macos_tools import with_progress
+
+            if mode in ("tree", "auto", "both", "ocr", "icon"):
+                if not _snapshot.elements and not _snapshot.targets:
+                    text += "\n" + _MAC_VISUAL
+                elif _snapshot.targets:
+                    text += "\nLocal matches are hints. If uncertain, inspect vision before acting."
+                if _snapshot.elements:
+                    text = with_progress(agent.backend, text)
         return text
-    except RuntimeError as exc:
+    except (RuntimeError, OSError, ImportError, ValueError) as exc:
         if sys.platform != "darwin":
             raise
         from .backends.macos import WindowBindingLost
 
-        if not isinstance(exc, WindowBindingLost):
+        if isinstance(exc, (PermissionError, InterruptedError)):
+            _reset_snapshot(agent)
+            if _mac_frames:
+                _mac_frames.clear()
             raise
-        return _mac_replan(agent, f"NOT READY: {exc}", refresh=False)
+        if agent._stop_reason():
+            return "STOPPED: wait for the user's instruction."
+        if isinstance(exc, WindowBindingLost):
+            return _mac_replan(agent, f"NOT READY: {exc}", refresh=False)
+        if mode not in ("auto", "ocr", "both", "icon") or (
+            mode == "both" and isinstance(exc, RuntimeError)
+        ):
+            raise
+        # A missing OCR engine or a bad local match is not the end of the task.
+        return _mac_replan(agent, f"Local observation unavailable ({type(exc).__name__}). "
+                           + _MAC_VISUAL, refresh=True)
 
 
 def _mac_replan(agent, message, window="", *, refresh=True):
@@ -144,7 +174,7 @@ def _mac_replan(agent, message, window="", *, refresh=True):
     global _snapshot
     if sys.platform != "darwin":
         return message
-    from .macos_tools import refresh_controls
+    from .macos_tools import refresh_controls, with_progress
 
     _reset_snapshot(agent)
     if _mac_frames:
@@ -155,14 +185,20 @@ def _mac_replan(agent, message, window="", *, refresh=True):
         try:
             _snapshot, tree = refresh_controls(agent, window)
             if tree:
-                return (message + "\nREPLAN: fresh controls in the original window. Re-evaluate "
-                        "the goal and remaining work. Never replay uncertain input.\n" + tree)
+                result = (message + "\nREPLAN: fresh controls in the original window. Re-evaluate "
+                          "remaining work. If these controls are insufficient, use vision. "
+                          "Never replay uncertain input.\n" + tree)
+                if message.startswith("UNVERIFIED"):
+                    _reset_snapshot(agent)
+                    result += "\nRead-only evidence. Observe again before further input."
+                return with_progress(agent.backend, result)
         except Exception:  # No speculative OCR, new frontmost window or repeated input.
             _reset_snapshot(agent)
             if reason := agent._stop_reason():
                 return f"STOPPED: {reason}. Wait for the user's instruction."
     return (message + "\nREPLAN: reselect the intended running window with switch_app if needed, "
-            "then observe and reassess. Never replay uncertain input.")
+            "then observe and reassess. If local evidence is insufficient, call vision. "
+            "Never replay uncertain input.")
 
 
 @mcp.tool()
@@ -269,6 +305,8 @@ def act(
     window: str = "",
     expect_label: str = "",
     expect_region: list[int] | None = None,
+    frame: _FrameArg = "",
+    point: _PointArg = None,
 ) -> str:
     """Computer Use 操作电脑、点击、输入、滚动、等待或按快捷键。click or move by exact target name
     or current ref. Optional click gesture: right, middle, double or triple. buttons
@@ -277,7 +315,10 @@ def act(
     intended string to ONE type call. The Mac types each character locally.
     Each input expires all refs. Never send separate tool calls per letter.
     Pointer moves are smooth by default. Mac click includes smooth motion,
-    hover and a verified press. REPLAN means reconsider using fresh evidence,
+    hover and a verified press. If local recognition is inconclusive on Mac,
+    inspect vision and pass kind=click or move, frame, point=[x,y] in the latest
+    image's pixels and a target description. One guarded point per frame.
+    REPLAN means reconsider using fresh evidence,
     not a request for manual approval. Do not replay an uncertain action.
     set_value replaces the whole field in one operation. For key, verify focus,
     omit target and pass one chord in keys (e.g. ["command","f"] on macOS).
@@ -302,7 +343,25 @@ def act(
         )
     if gesture and (kind != "click" or buttons is not None or action_json is not None):
         raise ValueError("Use gesture only with a single click target.")
-    if buttons is not None:
+    frame_target = None
+    if frame or point is not None:
+        if sys.platform != "darwin" or _mac_frames is None:
+            return "NOT EXECUTED: this action requires a Mac vision frame."
+        if (not frame or point is None or buttons is not None or action_json is not None
+                or text is not None or keys or amount or gesture or force or seconds != 1
+                or expect_label or expect_region is not None or is_ref(target.strip())):
+            return _mac_replan(agent, "NOT EXECUTED: do not combine a frame point with "
+                               "a ref, gesture, force, other input or an OCR guard.", window)
+        from .macos_tools import frame_action
+
+        try:
+            action, frame_target = frame_action(
+                agent, _mac_frames, frame, point, kind, target
+            )
+        except (RuntimeError, OSError, ValueError, TypeError) as exc:
+            return _mac_replan(agent, f"NOT EXECUTED: {exc} Inspect a new vision frame.", window)
+        _snapshot = Observation(source="visual")
+    elif buttons is not None:
         if kind is None:
             kind = "click"
         if (
@@ -332,6 +391,8 @@ def act(
         candidates = ""
         if (kind in TARGETED or kind == "type") and target and not is_ref(target):
             candidates = _read(agent, query=target, limit=8, positions=True)
+            if sys.platform == "darwin" and candidates.startswith(("STOPPED", "NOT READY", "Local observation unavailable")):
+                return "NOT EXECUTED: " + candidates
         try:
             action = resolve(_snapshot, kind, target, text, keys, amount, seconds)
             if gesture:
@@ -341,12 +402,13 @@ def act(
             if not context and is_ref(target) and (_snapshot.elements or _snapshot.targets):
                 context = "Use current refs. Compare nearby labels and control states."
             message = f"NOT EXECUTED: {exc}\n{context}".strip()
-            if is_ref(target):
-                if _snapshot.elements or _snapshot.targets:
-                    if sys.platform == "darwin":
-                        message += "\nREPLAN: use the latest observation or observe again."
-                else:
+            if sys.platform == "darwin":
+                if is_ref(target):
+                    if _snapshot.elements or _snapshot.targets:
+                        return message + "\nREPLAN: keep the latest refs or inspect vision. Never replay uncertain input."
                     return _mac_replan(agent, message, window)
+                if "REPLAN" not in message:
+                    message += "\n" + _MAC_VISUAL
             return message
 
     if buttons is None:
@@ -408,6 +470,7 @@ def act(
                 force=force,
                 require_target=action_json is None,
                 native_only=buttons is not None,
+                **({"frame_target": frame_target} if frame_target else {}),
             )
             if not record.ok:
                 if record.error and record.error.startswith("blocked by safety policy"):
@@ -450,6 +513,8 @@ def act(
             result += " " + record.feedback
         if sys.platform == "darwin" and action.kind == "type":
             result += " Refs expired. Do not retype. For further input, observe again and send only the remaining text in one type call."
+            if "readback unconfirmed" in result:
+                result += " REPLAN: check this field with vision before deciding what remains."
         result += tab_feedback(agent.backend, focus, agent._wait)
         if expired_frame:
             result += f" Frame {expired_frame} expired after input."
@@ -461,11 +526,16 @@ def act(
                     result += "\n" + pixel_diff(before, agent.backend.capture())
                 if check.strip():
                     agent._wait(0)
+                    if sys.platform == "darwin" and hasattr(agent.backend, "check_foreground"):
+                        agent.backend.check_foreground()
                     fresh = _read(agent, query=check.strip(), limit=3)
                     if _snapshot.elements or _snapshot.targets:
                         result += "\nobserved: " + fresh
                     else:
-                        result += "\nResult not seen yet. Observe again before retrying."
+                        if sys.platform == "darwin":
+                            result += "\nResult not seen yet. Do not replay. " + fresh
+                        else:
+                            result += "\nResult not seen yet. Observe again before retrying."
                 elif feedback:
                     agent._wait(0)
                     _snapshot, changed = agent.view.changes(origin=origin)
@@ -473,6 +543,8 @@ def act(
                         result += "\n" + changed
             except Exception as exc:  # noqa: BLE001 - preserve success even if the check fails
                 result += f"\nCheck unavailable: {exc}. Do not repeat the action blindly."
+                if sys.platform == "darwin":
+                    return _mac_replan(agent, result, window, refresh=False)
         return result + _rename_hint(agent, window)
     finally:
         if not quiet_wait:

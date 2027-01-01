@@ -157,6 +157,7 @@ class Agent:
         force: bool = False,
         require_target: bool = False,
         native_only: bool = False,
+        frame_target=None,
     ) -> StepRecord:
         """One gated action, shared by direct MCP calls and autonomous runs."""
         record = StepRecord(
@@ -167,7 +168,7 @@ class Agent:
             ok=False,
         )
         el = next((e for e in obs.elements if e.id == action.element_id), None)
-        target = target_at(action, obs)
+        target = frame_target or target_at(action, obs)
         name = target.label if target else (" ".join([el.name, *el.aliases]) if el else "")
         assessment = self.safety.assess(action, element_name=name)
         dispatched = False

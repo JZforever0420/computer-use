@@ -1,6 +1,6 @@
 """Transient desktop images for a vision model, with reversible pixel coordinates.
 
-Only geometry and an opaque window identity survive a capture. PNGs are never
+Only geometry, identity and optional tile digests survive a capture. PNGs are never
 written to disk or cached between tool calls.
 """
 
@@ -169,10 +169,12 @@ class _Frame:
     size: tuple[int, int]
     display: bool
     track: tuple | None = None
+    tiles: dict | None = None
 
 
 class VisionFrames:
-    def __init__(self, *, ttl=120.0, clock=time.monotonic):
+    def __init__(self, *, ttl=120.0, clock=time.monotonic, fingerprint=None):
+        self._fingerprint = fingerprint
         self._clock = clock
         self._ttl = ttl
         self._frame: _Frame | None = None
@@ -191,7 +193,7 @@ class VisionFrames:
     _guard = staticmethod(check_window)
 
     def capture(
-        self, backend, *, region=None, display=False, max_side=1440, grid=False, source_frame=""
+        self, backend, *, region=None, display=False, max_side=1440, grid=False, source_frame="", hints=True
     ) -> tuple[str, bytes]:
         previous = self._current(backend, source_frame) if source_frame else None
         self.clear()
@@ -218,6 +220,8 @@ class VisionFrames:
             rx, ry, rw, rh = region
             if x < rx or y < ry or x + w > rx + rw or y + h > ry + rh:
                 raise ValueError("Captured pixels lie outside the requested region")
+        # Optional local integrity check on the original window, before resizing or drawing.
+        tiles = self._fingerprint(image) if self._fingerprint else None
         if max(w, h) > max_side:
             factor = max_side / max(w, h)
             size = max(1, round(w * factor)), max(1, round(h * factor))
@@ -233,13 +237,13 @@ class VisionFrames:
         )
         if previous:
             text += " Zoom replaces the previous frame. Use only this image for coordinates."
-        if not display:
+        if hints and not display:
             from .path_hints import stroke_hint
 
             if hint := stroke_hint(image):
                 text += "\n" + hint
         track = None
-        if region and max(image.size) <= 1400:
+        if hints and region and max(image.size) <= 1400:
             from .track_hints import detect_track
 
             track = detect_track(image)
@@ -261,6 +265,7 @@ class VisionFrames:
             image.size,
             display,
             track,
+            tiles,
         )
         return text, blob
 
