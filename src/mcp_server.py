@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import Literal
 
 from mcp.server.fastmcp import FastMCP, Image
-from pydantic import StrictBool, StrictInt
+from pydantic import BaseModel, Field, StrictBool, StrictInt
 from pydantic.json_schema import SkipJsonSchema
 
 from .agent import Agent
@@ -27,7 +27,16 @@ from .safety import RiskLevel, SafetyPolicy
 from .skill import INSTRUCTIONS, TARGETED, Kind, is_ref, resolve, select
 from .visual import OcrLocator
 
-_KindArg = Literal[Kind, "drag"] if sys.platform == "darwin" else Kind
+
+class _FrameStep(BaseModel, extra="forbid"):
+    kind: Literal["click", "drag"]
+    point: list[StrictInt] = Field(min_length=2, max_length=2)
+    target: str = Field(min_length=1, max_length=240)
+    end_point: list[StrictInt] | None = Field(default=None, min_length=2, max_length=2)
+
+
+_StepsArg = list[_FrameStep] | None if sys.platform == "darwin" else SkipJsonSchema[list[_FrameStep] | None]
+_KindArg = Literal[Kind, "drag", "batch"] if sys.platform == "darwin" else Kind
 _FrameArg = str if sys.platform == "darwin" else SkipJsonSchema[str]
 _PointArg = list[StrictInt] | None if sys.platform == "darwin" else SkipJsonSchema[list[StrictInt] | None]
 _NextFrameArg = StrictBool if sys.platform == "darwin" else SkipJsonSchema[StrictBool]
@@ -359,7 +368,8 @@ def _mac_focus(agent, expected, *, keyboard_only=False, report_empty=False):
         return "Focus unconfirmed. Reassess with observe(mode='tree') before keys or typing."
 
 
-def _mac_next_frame(agent, previous, window, result, *, hover=None, cursor=None, include_focus=True):
+def _mac_next_frame(agent, previous, window, result, *, hover=None, cursor=None, include_focus=True,
+                    required_focus=None):
     """Return evidence for the next decision. Never issue or replay input."""
     from .macos_tools import focus_before_read
     from .vision_frames import check_window
@@ -371,6 +381,8 @@ def _mac_next_frame(agent, previous, window, result, *, hover=None, cursor=None,
         if not agent.view.enabled or not _config.agent.vision:
             raise PermissionError("Vision disabled")
         check_window(backend, previous.identity)
+        if required_focus is not None and backend.focus_token() != required_focus:
+            raise TargetUnavailable("Focus changed before feedback.")
         if window and not backend.window_matches(window):
             raise RuntimeError("Window title changed")
         if hover is not None:
@@ -380,7 +392,7 @@ def _mac_next_frame(agent, previous, window, result, *, hover=None, cursor=None,
     try:
         # Allow the renderer to replace its drag preview before returning the
         # image. This is interruptible and never delays a held mouse button.
-        agent._wait(0.32 if result.startswith("executed: drag") else 0.16)
+        agent._wait(0.60 if result.startswith("executed: drag") else 0.16)
         guard()
         if include_focus:
             _reset_snapshot(agent)
@@ -417,6 +429,82 @@ def _mac_next_frame(agent, previous, window, result, *, hover=None, cursor=None,
         return result + "\nNo image returned. Do not replay. " + advice
 
 
+def _mac_batch(agent, frame, steps, window):
+    """Return the dispatched prefix and one view. A refusal never runs the suffix."""
+    from .macos_tools import FrameBatch
+
+    if not _mac_frames or not frame or not steps or not 2 <= len(steps) <= 6:
+        return "NOT EXECUTED: use one Mac frame and 2..6 independent steps. REPLAN."
+    try:
+        steps = [_FrameStep.model_validate(step) for step in steps]
+    except ValueError:
+        return "NOT EXECUTED: check each independent click/drag and its coordinates. REPLAN."
+
+    total, done = len(steps), 0
+    batch = None
+    uncertain = False
+    _arm(agent)
+    try:
+        if agent.overlay:
+            agent.overlay.activity("核对连续动作", busy=True)
+        batch = FrameBatch(agent, _mac_frames, frame, window,
+                           lambda: agent.view.enabled and _config.agent.vision)
+        _reset_snapshot(agent)
+        plan = batch.plan(steps)
+        for i, (action, start) in enumerate(plan, 1):
+            batch.guard()
+            # If the dispatcher itself raises (e.g. after input, writing the
+            # audit record), never label this step safe to repeat.
+            uncertain = True
+            record = agent.perform(
+                action, Observation(source="visual"), step=i, require_target=True,
+                frame_target=start, before_motion=lambda target=start: batch.before_motion(target),
+            )
+            if not record.ok:
+                uncertain = record.failure == "unverified"
+                if record.error and record.error.startswith("blocked by safety policy"):
+                    raise PermissionError(f"Sensitive step {i}.")
+                raise TargetUnavailable(record.error or "Input refused.")
+            _mac_frames.after_input(action, start)
+            batch.after_input(start)
+            done, uncertain = i, False
+        return _mac_next_frame(
+            agent, batch.state, window,
+            f"executed: batch completed={done}/{total}. Inspect all results in this image.",
+            required_focus=batch.focus,
+        )
+    except Exception as exc:
+        _mac_frames.clear()
+        _reset_snapshot(agent)
+        progress = f"completed={done}/{total}."
+        if uncertain:
+            progress += f" Step {done + 1} UNVERIFIED, possibly dispatched."
+        if done or uncertain:
+            progress += " No later steps ran. Never replay completed or uncertain input."
+        else:
+            progress += " No press occurred."
+        if agent._stop_reason() or isinstance(exc, InterruptedError):
+            return f"STOPPED: {progress} Wait for the user's instruction."
+        if isinstance(exc, PermissionError):
+            return f"BLOCKED: {progress} {exc}"
+        status = "PARTIAL" if done or uncertain else "NOT EXECUTED"
+        reason = str(exc) if isinstance(exc, (ValueError, RuntimeError)) else type(exc).__name__
+        result = f"{status}: {progress} {reason} REPLAN: inspect and decide only what remains."
+        if batch is not None and not uncertain:
+            if total - done >= 2:
+                result += " If the remaining targets are clear and independent in the new view, plan a new batch."
+            try:
+                batch.guard()
+            except (InterruptedError, RuntimeError, OSError, ValueError) as guard_error:
+                if isinstance(guard_error, InterruptedError) or agent._stop_reason():
+                    return f"STOPPED: {progress} Wait for the user's instruction."
+            else:
+                return _mac_next_frame(agent, batch.state, window, result, required_focus=batch.focus)
+        return _mac_replan(agent, result, window, refresh=False)
+    finally:
+        _mac_idle(agent)
+
+
 @mcp.tool(structured_output=False if sys.platform == "darwin" else None)
 def act(
     action_json: SkipJsonSchema[Action | str | None] = None,
@@ -440,6 +528,7 @@ def act(
     end_point: _PointArg = None,
     next_frame: _NextFrameArg = False,
     control_name: _FrameArg = "",
+    steps: _StepsArg = None,
 ) -> _ActResult:
     """Computer Use 操作电脑、点击、输入、滚动、等待或按快捷键。click or move by exact target name
     or current ref. Only named/ref clicks accept right, middle, double or triple. buttons
@@ -455,7 +544,16 @@ def act(
     image's pixels and a target description. For a same-window Mac drag use
     kind=drag, frame, point=[x,y], end_point=[x,y] and target describing both
     endpoints. Frame clicks are single only. Omit gesture.
-    One gesture per frame. Inspect the result before continuing.
+    Mac: prefer ONE act(kind="batch", frame=latest_full_window_id, steps=[...])
+    for 2..6 independent visible drags/clicks whose targets are already clear.
+    Each step has kind, point, target description and (drag only) end_point.
+    Example steps=[{"kind":"drag","point":[20,90],"end_point":[230,210],"target":"first box"},
+    {"kind":"drag","point":[20,90],"end_point":[510,210],"target":"second box"}].
+    Reuse a fixed source, never a prior landing. No typing, shortcuts, dialogs,
+    submit, delete, force or actions depending on new content in a batch.
+    The Mac checks each step, halts on change and returns progress and one
+    updated image when safe. Inspect it, replan only what remains. Otherwise
+    use one gesture per frame.
     REPLAN means reconsider using fresh evidence,
     not a request for manual approval. Do not replay an uncertain action.
     set_value replaces the whole field in one operation. For key, verify focus,
@@ -465,7 +563,9 @@ def act(
     For visual work on Mac prefer next_frame=true for frame clicks, moves,
     drags and scrolls. Inspect this updated image directly. A key can also
     request next_frame=true with the latest frame and no point, after checking
-    focus. Fresh AX focus is a new observation. Reuse it if it confirms the
+    focus. For visual work after type, include its full-window frame,
+    focused field ref and next_frame=true to see the verified result.
+    Fresh AX focus is a new observation. Reuse it if it confirms the
     intended field, without a redundant tree call. A refused drag may include a new hover
     view for REPLAN. Inspect the result. A line touching a shape does not
     prove it is attached.
@@ -481,8 +581,16 @@ def act(
         return f"STOPPED: {reason}. Wait for the user's instruction."
     if _interaction and _interaction.mouse.held:
         return "Finish the active gesture with gesture(action='up')."
+    if steps is not None or kind == "batch":
+        if (sys.platform != "darwin" or kind not in (None, "batch") or force or verify
+                or action_json is not None or buttons is not None or target or control_name
+                or point is not None or end_point is not None or gesture or text is not None
+                or keys is not None or amount or seconds != 1 or check or expect_label
+                or expect_region is not None):
+            return "NOT EXECUTED: use only Mac batch, frame, steps and optional window. REPLAN."
+        return _mac_batch(agent, frame, steps, window.strip())
     if next_frame and (sys.platform != "darwin" or not frame
-                       or kind not in ("click", "move", "drag", "scroll", "key")):
+                       or kind not in ("click", "move", "drag", "scroll", "key", "type")):
         return ("NOT EXECUTED: next_frame requires a current Mac frame. For a key "
                 "without one, verify focus and omit next_frame. Do not reuse an expired frame.")
     if verify and not agent.view.enabled:
@@ -510,6 +618,25 @@ def act(
     # A key can request the same image area as feedback. It still needs an
     # independent, already observed focus. Do not read or repair focus here.
     key_view = next_frame and kind == "key"
+    type_view = next_frame and kind == "type"
+    if type_view:
+        # No literal lookup or fresh binding. The latest full-window image
+        # must already have established this exact focused field.
+        if (_mac_frames is None or not _mac_frames.frame_focus
+                or _mac_frames.frame_focus[0] != frame or not is_ref(target.strip())
+                or not target.strip().startswith("e") or not text or point is not None
+                or end_point is not None or keys is not None or buttons is not None
+                or action_json is not None or force or verify or check or amount or seconds != 1
+                or expect_label or expect_region is not None or not agent.view.enabled
+                or not _config.agent.vision):
+            return "NOT EXECUTED: use type with its current focused field, text and full-window frame."
+        try:
+            previous_frame = _mac_frames._current(agent.backend, frame)
+            agent.backend.require_key_focus()
+            if agent.backend.focus_token() != _mac_frames.frame_focus[1]:
+                raise TargetUnavailable("Focused field changed.")
+        except (RuntimeError, OSError, ValueError) as exc:
+            return _mac_replan(agent, f"NOT EXECUTED: {exc}", window)
     if key_view:
         if (_mac_frames is None or point is not None or end_point is not None or target
                 or buttons is not None or action_json is not None or force or text is not None
@@ -521,7 +648,7 @@ def act(
             previous_frame = _mac_frames._current(agent.backend, frame)
         except (RuntimeError, OSError, ValueError) as exc:
             return _mac_replan(agent, f"NOT EXECUTED: {exc} Inspect a new vision frame.", window)
-    if not key_view and (frame or point is not None or end_point is not None or kind == "drag"):
+    if not (key_view or type_view) and (frame or point is not None or end_point is not None or kind == "drag"):
         if sys.platform != "darwin" or _mac_frames is None:
             return "NOT EXECUTED: this action requires a Mac vision frame."
         if (not frame or point is None or buttons is not None or action_json is not None
@@ -739,8 +866,11 @@ def act(
             result += (" Click only. A style panel does not identify the selection. "
                        "Before Delete, inspect selection handles in a post-click image and verify focus.")
         if sys.platform == "darwin" and action.kind == "type":
-            result += (" Refs expired. Do not retype. For more text, inspect the field first. "
-                       "For a key now omit frame and next_frame.")
+            result += " Refs expired. Do not retype. For more text, inspect the field first."
+            if not type_view:
+                result += " For a key now omit frame and next_frame."
+            elif typing_focus is None or "verified by field readback" not in (record.feedback or ""):
+                return result + " REPLAN: inspect the field. No automatic image after uncertain input."
             if "readback unconfirmed" in result:
                 result += " REPLAN: check this field with vision before deciding what remains."
         result += tab_feedback(agent.backend, focus, agent._wait)
@@ -775,7 +905,8 @@ def act(
                     return _mac_replan(agent, result, window, refresh=False)
         if previous_frame is not None:
             return _mac_next_frame(agent, previous_frame, window.strip(), result,
-                                   include_focus=not check.strip())
+                                   include_focus=not check.strip(),
+                                   required_focus=typing_focus if type_view else None)
         if (sys.platform == "darwin" and not check.strip() and not force
                 and hasattr(agent.backend, "observe_focus")
                 and (kind == "key" or (kind == "type" and typing_focus is not None

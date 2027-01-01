@@ -159,6 +159,7 @@ class Agent:
         require_target: bool = False,
         native_only: bool = False,
         frame_target=None,
+        before_motion: Callable[[], None] | None = None,
     ) -> StepRecord:
         """One gated action, shared by direct MCP calls and autonomous runs."""
         record = StepRecord(
@@ -264,6 +265,11 @@ class Agent:
                     if destination is not None and destination != self.pointer_guard.point:
                         self.pointer_guard.clear()
                         pending = False
+                # A prepared action can go stale even during the indicator delay.
+                # Its caller may only veto the motion, never change its target.
+                if before_motion is not None:
+                    before_motion()
+                    self._wait(0)
                 if action.kind == "scroll" and frame_target is not None:
                     dispatched = True
                     self.backend.scroll(
@@ -278,8 +284,8 @@ class Agent:
                         self._wait(0.085)
 
                     def verify_drag():
-                        destination.verify(self.backend, destination.center)
-                        frame_target.verify(self.backend, start)
+                        destination.verify(self.backend, destination.center, wait=self._wait)
+                        frame_target.verify(self.backend, start, wait=self._wait)
                         if self.backend.position() != start:
                             raise TargetUnavailable("Pointer moved before drag. No press.")
                         self._wait(0)

@@ -152,6 +152,11 @@ class _MacFrames(VisionFrames):
     # and its connector. A successful click proves neither selection.
     pending_click = None
     automatic_frame = ""
+    frame_focus = None
+
+    def clear(self):
+        super().clear()
+        self.frame_focus = None
 
     def focus_feedback(self, agent, expected, observe_focus):
         # Cropping must not silently read controls outside the requested area.
@@ -164,6 +169,9 @@ class _MacFrames(VisionFrames):
                 evidence = observe_focus(agent, expected)
                 if agent.backend.focus_token() != expected:
                     raise WindowBindingLost("Focus changed after capture.")
+                # Only a full-window frame with an actual focus observation
+                # can be used to prepare multiple inputs.
+                self.frame_focus = state.id, expected
                 return evidence
         return "Use observe(mode='tree') to verify focus before keys or typing."
 
@@ -220,8 +228,15 @@ class _FramePoint:
     endpoint: str = "Target"
     source = "frame"
 
-    def verify(self, backend, point):
+    def verify(self, backend, point, *, wait=None):
         check_window(backend, self.window)
+        # Like frame_action, prime AX after switching between distant endpoints.
+        # Neither a changed label nor a different hit can replace the original.
+        if wait is not None:
+            if backend.point_labels(point) != self.labels:
+                raise TargetUnavailable(f"{self.endpoint} control labels changed during hover. No press.")
+            wait(0.04)
+            check_window(backend, self.window)
         reason = None
         if point != self.center:
             reason = "coordinates"
@@ -325,6 +340,119 @@ def frame_action(agent, frames, frame, point, kind, description, end_point=None,
     if changed:
         raise DragImageChanged(changed, start, cursor)
     return Action(kind=kind, x=start.center[0], y=start.center[1], amount=amount), start
+
+
+_SINGLE_STEP_LABELS = {
+    "save", "submit", "confirm", "replace", "ok", "apply", "sign in",
+    "保存", "存储", "提交", "确认", "确定", "替换", "应用", "登录",
+}
+
+
+class FrameBatch:
+    """One immutable frame for independent targets. Never rebase coordinates on a new view."""
+
+    def __init__(self, agent, frames, frame, window, enabled):
+        from copy import copy
+
+        self.agent, self.backend = agent, agent.backend
+        self.window, self.enabled = window, enabled
+        self.state = frames._current(self.backend, frame)
+        if not frames.frame_focus or frames.frame_focus[0] != frame:
+            raise TargetUnavailable("Use a full-window vision with stable focus for a batch.")
+        self.focus = frames.frame_focus[1]
+        self.backend.require_key_focus()
+        self.cursor = self.backend.position()
+        # Consume the public token once. Only this invocation can keep comparing
+        # against its original tiles and deadline, even between input events.
+        self.source = copy(frames)
+        frames.clear()
+        self.guard()
+
+    def guard(self):
+        self.agent._wait(0)
+        if not self.enabled():
+            raise TargetUnavailable("Vision disabled.")
+        self.source._current(self.backend, self.state.id)
+        self.backend.check_batch_window()
+        if self.window and not self.backend.window_matches(self.window):
+            raise TargetUnavailable("Window title changed.")
+        if self.focus is None or self.backend.focus_token() != self.focus:
+            raise TargetUnavailable("Focus changed.")
+        if self.backend.position() != self.cursor:
+            raise InterruptedError("Pointer moved between steps.")
+
+    def plan(self, steps):
+        """Resolve all targets and assess both native labels and descriptions up front."""
+        from .safety import RiskLevel, SafetyPolicy
+        from .skill import is_ref
+
+        plan = []
+        used = set()
+        policy = SafetyPolicy()  # Sensitive actions are always single-step, even with policy off.
+        for i, step in enumerate(steps, 1):
+            self.guard()
+            if is_ref(step.target.strip()):
+                raise TargetUnavailable(f"Step {i} needs a description, not a control ref.")
+            action, start = frame_action(
+                self.agent, self.source, self.state.id, step.point, step.kind,
+                step.target, step.end_point,
+            )
+            end = start.destination or start
+            if action.kind == "drag" and max(abs(a - b) for a, b in zip(start.center, end.center)) < 6:
+                raise TargetUnavailable(f"Drag {i} too short.")
+            # Repeated palette sources are fine. No clicks on a prior landing
+            # and no chained drags of an object that did not exist in the frame.
+            if any(max(abs(a - b) for a, b in zip(point, old)) < 6
+                   for point in (start.center, end.center) for old in used):
+                raise TargetUnavailable(f"Overlapping steps at {i}. Inspect the first result separately.")
+            used.add(end.center)
+            labels = (step.target, *start.labels, *(end.labels if start.destination else ()))
+            if (any(x.strip().casefold().rstrip("….") in _SINGLE_STEP_LABELS for x in labels)
+                    or policy.assess(action, element_name=start.label).level == RiskLevel.HIGH
+                    or self.agent.safety.assess(action, element_name=start.label).level == RiskLevel.HIGH):
+                raise PermissionError(f"Sensitive step {i}. Never batch a sensitive operation.")
+            plan.append((action, start))
+        self.guard()
+        return plan
+
+    def _changed(self, targets):
+        """Compare the exact same unscaled tiles as an individual frame action."""
+        image, origin = self.backend.capture(self.state.bounds)
+        self.guard()
+        if (*origin, *image.size) != self.state.bounds:
+            raise TargetUnavailable("Frame geometry changed.")
+        for item in targets:
+            x, y = item.center
+            current = _tiles(image, (x - origin[0], y - origin[1]))
+            if not current or not self.state.tiles:
+                raise TargetUnavailable("Cannot verify the requested point.")
+            if any(self.state.tiles.get(k) != value for k, value in current.items()):
+                return True
+        return False
+
+    def before_motion(self, start):
+        self.guard()
+        targets = (start, start.destination) if start.destination else (start,)
+        if self._changed(targets):
+            raise TargetUnavailable("A planned point changed since the original image.")
+        for item in targets:
+            item.verify(self.backend, item.center, wait=self.agent._wait if start.destination else None)
+        self.guard()
+        # Once movement is authorized, the expected hover position changes.
+        # A refusal at that exact position is a replan, not user takeover.
+        self.cursor = start.center
+
+    def after_input(self, start):
+        end = start.destination or start
+        self.cursor = end.center
+        self.agent._wait(0.60 if start.destination else 0.16)
+        self.guard()
+        pointer_identity(self.backend, end.center)
+        # A change is evidence of activity only. The caller still judges the
+        # result. With no evidence, do not send the remaining actions.
+        if not self._changed((end,)):
+            raise TargetUnavailable("No visible change at the landing. Inspect the result.")
+        self.guard()
 
 
 def with_progress(backend, result):
@@ -585,7 +713,9 @@ def register(
                     "or grid failure call vision again without frame or grid."]
         info += ("\nUse your own judgment. For a visible target missed by local tools, "
                  "act with this frame, image point=[x,y] and target description. "
-                 "One move, click, scroll (add amount) or same-window drag (add end_point=[x,y]). "
+                 "For 2-6 independent visible drags or clicks on a stable full window, prefer "
+                 "one act(kind='batch', frame=..., steps=[{kind,point,target,end_point for drag}, ...]). "
+                 "Otherwise use a single move, click, scroll (amount) or drag (end_point=[x,y]). "
                  "For small targets try grid=true. Prefer next_frame=true to inspect the result "
                  "without a separate vision call.\n" + focus)
         if frames.pending_click:
