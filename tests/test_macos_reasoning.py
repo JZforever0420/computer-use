@@ -7,6 +7,8 @@ import pytest
 from mcp.server.fastmcp import FastMCP
 from PIL import Image
 
+from test_macos_backend import mac  # noqa: F401
+
 from src import macos_tools, mcp_server as server
 from src.agent import Agent
 from src.config import Config
@@ -199,3 +201,241 @@ def test_matching_name_never_substitutes_for_a_frame_point(session):
     backend, _, _, args = session
     assert "NOT EXECUTED" in server.act(**args, control_name="All Clear")
     assert backend.clicks == 0
+
+
+def test_drag_on_scaled_frame_checks_both_points_before_one_press(session):
+    b, a, frames, args = session
+    args.update(kind="drag", end_point=[130, 55])
+    presses = []
+
+    def drag(end, *, verify):
+        verify()
+        presses.append((b.position(), end))
+
+    b.drag_current = drag
+    assert "executed: drag" in server.act(**args)
+    assert not frames.last_id and "NOT EXECUTED" in server.act(**args)
+    assert presses == [((-139, 91), (-39, 121))]
+    assert b.clicks == 0 and a.pointer_guard.point is None
+
+
+@pytest.mark.parametrize("change", [
+    {"frame": ""}, {"end_point": None}, {"kind": "move"}, {"kind": "click"},
+    {"end_point": [80, 40]}, {"end_point": [0, 80]}, {"end_point": [True, 15]},
+    {"force": True}, {"text": "a"}, {"control_name": "X"}, {"point": None},
+])
+def test_drag_never_degrades_to_a_click_or_an_unbound_drag(session, change):
+    b, _, _, args = session
+    b.drag_current = Mock()
+    args.update(kind="drag", end_point=[130, 55])
+    assert "NOT EXECUTED" in server.act(**{**args, **change})
+    b.drag_current.assert_not_called()
+    assert b.clicks == 0 and b.position() == (0, 0)
+
+
+@pytest.mark.parametrize("change", ["sensitive", "stale", "hit", "appearance", "takeover", "partial"])
+def test_drag_revalidates_destination_and_does_not_replay_uncertain_input(session, change):
+    b, _, _, args = session
+    args.update(kind="drag", end_point=[130, 55])
+    presses = []
+    end = (-39, 121)
+    if change == "sensitive":
+        b.point_labels = lambda p: ("Delete",) if p == end else ()
+    if change == "stale":
+        b.rendered.putpixel((261, 111), (0, 0, 0))
+
+    def drag(stop, *, verify):
+        if change == "hit":
+            identity = b.pointer_identity
+            b.pointer_identity = lambda p: {} if p == end else identity(p)
+        if change == "appearance":
+            b.rendered.paste("white", (242, 96, 282, 127))
+        if change == "takeover":
+            b.position_now = (1, 1)
+        verify()
+        presses.append(stop)
+        raise RuntimeError("Partial drag")
+
+    b.drag_current = drag
+    result = server.act(**args)
+    if change == "partial":
+        assert "UNVERIFIED" in result and presses == [end]
+    else:
+        assert ("BLOCKED" if change == "sensitive" else "NOT EXECUTED") in result
+        assert not presses
+    assert not b.clicks
+
+
+@pytest.mark.parametrize("query", ["Ink Edit", "ink edit", "org.example.ink", "org.example.ink.mac"])
+def test_mac_running_hint_never_activates_or_lists_unrelated_windows(query, monkeypatch):
+    import sys
+    from src.backends.macos import MacOSBackend
+
+    app = Mock()
+    app.isTerminated.return_value = False
+    app.activationPolicy.return_value = 0
+    app.processIdentifier.return_value = 8
+    app.localizedName.return_value = "Ink Edit"
+    app.bundleIdentifier.return_value = "org.example.ink.mac"
+    running = [app]
+    workspace = Mock()
+    workspace.sharedWorkspace().runningApplications.return_value = running
+    monkeypatch.setitem(sys.modules, "AppKit", SimpleNamespace(NSWorkspace=workspace))
+    b = MacOSBackend.__new__(MacOSBackend)
+    b._as = Mock(kAXWindowsAttribute="windows", kAXRoleAttribute="role", kAXTitleAttribute="title")
+    windows = ["Demo - Ink", "Unrelated"]
+    b._attr = lambda e, k: {"windows": windows, "role": "AXWindow", "title": e}[k]
+    hint = b._running_hint(query, "Demo")
+    assert "org.example.ink.mac" in hint and "Demo - Ink" in hint
+    assert "Unrelated" not in hint and "Demo" not in b._running_hint(query, "")
+    windows.append("Demo - Ink 2")
+    assert "Demo" not in b._running_hint(query, "Demo")
+    assert not b._running_hint("org.example", "") and not b._running_hint("Ink", "")
+    running.append(app)
+    assert not b._running_hint(query, "Demo")
+    app.activateWithOptions_.assert_not_called()
+    b._as.AXUIElementSetAttributeValue.assert_not_called()
+
+
+@pytest.mark.parametrize("stage", ["success", "covered", "changed", "sent"])
+def test_model_selects_visible_scroll_region_and_distinguishes_preflight(session, stage):
+    from src.backends.macos import MacOSBackend
+
+    b, _, frames, args = session
+    b.scroll = MacOSBackend.scroll.__get__(b)
+    b._check_stop = Mock()
+    b._gui = Mock()
+    move = b.move_to
+
+    def hover(x, y):
+        move(x, y)
+        if stage == "covered":
+            raise RuntimeError("Control is covered.")
+        if stage == "changed":
+            b.rendered.paste("white", (148, 70, 175, 96))
+
+    b.move_to = hover
+    if stage == "sent":
+        b._gui.scroll.side_effect = RuntimeError("after dispatch")
+    args.update(kind="scroll", amount=-3)
+    result = server.act(**args)
+    if stage in ("success", "sent"):
+        assert ("executed: scroll" if stage == "success" else "UNVERIFIED") in result
+        b._gui.scroll.assert_called_once_with(3)
+    else:
+        assert "NOT EXECUTED" in result and "REPLAN" in result
+        b._gui.scroll.assert_not_called()
+    assert not b.clicks and not frames.last_id
+
+
+@pytest.mark.parametrize("kind,amount", [("scroll", 0), ("click", 2), ("move", -1)])
+def test_image_action_rejects_inconsistent_scroll_amount(session, kind, amount):
+    b, _, _, args = session
+    assert "NOT EXECUTED" in server.act(**{**args, "kind": kind, "amount": amount})
+    assert not b.clicks and b.position() == (0, 0)
+
+@pytest.mark.parametrize("role", ["AXTextField", "AXTextArea"])
+def test_web_editor_uses_one_keyboard_path_even_if_ax_claims_selection_writable(mac, role):
+    api = mac._as
+    api.AXUIElementIsAttributeSettable.side_effect = lambda *args: (0, True)
+    field = api.nodes["field"]
+    field.update(AXRole=role, AXValue="old", AXNumberOfCharacters=3,
+                 AXSelectedTextRange=(0, 3), AXParent="inner")
+    api.nodes["inner"] = {"AXRole": "AXGroup", "AXParent": "web"}
+    api.nodes["web"] = {"AXRole": "AXWebArea", "AXParent": "window"}
+    api.kAXValueCFRangeType = 4
+    api.AXValueGetValue = lambda r, *_: (True, r)
+
+    def type_selection(tap, event):
+        if not event["down"]:
+            return
+        start, length = field["AXSelectedTextRange"]
+        value = field["AXValue"]
+        value = value[:start] + event["s"] + value[start + length:]
+        field.update(AXValue=value, AXNumberOfCharacters=len(value),
+                     AXSelectedTextRange=(start + event["n"], 0))
+
+    api.CGEventPost.side_effect = type_selection
+    ref = mac.snapshot()[1]
+    assert "verified by field readback" in mac.type_text("质检", ref.id)
+    assert field["AXValue"] == "质检"
+    assert api.CGEventPost.call_count == 4
+    api.AXUIElementSetAttributeValue.assert_not_called()
+
+
+@pytest.mark.parametrize("background,ink", [("white", "black"), ("black", "white")])
+def test_icon_centers_use_resized_frame_not_desktop_pixels(session, background, ink):
+    from PIL import ImageDraw
+    b, _, frames, _ = session
+    b.rendered = Image.new("RGB", (480, 260), background)
+    draw = ImageDraw.Draw(b.rendered)
+    for y in (46, 106, 166, 226):
+        for x in (50, 114, 178, 242, 306):
+            if y == 46 and x in (178, 242):
+                continue
+            draw.rectangle((x - 20, y - 14, x + 19, y + 13), outline=ink, width=4)
+    original = b.rendered.tobytes()
+    meta, _ = frames.capture(b, max_side=240, hints=False)
+    assert "y=53 x=25,57,89,121,153" in meta
+    assert "y=23 x=25,57,153" not in meta  # no inferred points across a wide gap
+    assert frames.map_points(b, frames.last_id, [[58, 53]]) == [(-183, 117)]
+    assert b.rendered.tobytes() == original
+    assert not b.clicks
+
+
+def test_icon_hints_never_gate_image_or_fabricate_positions(session, monkeypatch):
+    b, _, frames, _ = session
+    meta, raw = frames.capture(b)
+    assert "icon centers" not in meta
+    monkeypatch.setattr(frames, "_image_hint", Mock(side_effect=RuntimeError("vision unavailable")))
+    new, data = frames.capture(b)
+    assert raw == data and frames.last_id in new and "icon centers" not in new
+
+
+@pytest.mark.parametrize("case", ["no_image", "wrong_crop", "new_window", "changed", "expired", "hit"])
+def test_visual_click_then_delete_needs_fresh_stable_selection(session, case):
+    b, _, frames, args = session
+    b.press = Mock()
+    assert "executed: click" in server.act(**args)
+    if case == "wrong_crop":
+        frames.capture(b, region=(-300, 10, 100, 60))
+    elif case != "no_image":
+        if case == "new_window":
+            b.state += 1
+        frames.capture(b)
+        if case == "changed":
+            b.rendered.putpixel((161, 81), (255, 0, 0))
+        if case == "expired":
+            frames._clock = lambda: float("inf")
+        if case == "hit":
+            b.pointer_identity = Mock(side_effect=[1, 2])
+    for key in ("delete", "backspace"):
+        result = server.act(kind="key", keys=[key])
+        assert "NOT EXECUTED" in result and "REPLAN" in result and "selection" in result
+    b.press.assert_not_called()
+    assert not frames.last_id
+
+
+@pytest.mark.parametrize("keys", [["delete"], ["command", "z"]])
+def test_reviewed_selection_and_immediate_undo_are_supported(session, keys):
+    b, _, frames, args = session
+    b.press = Mock()
+    assert "executed: click" in server.act(**args)
+    if keys == ["delete"]:
+        frames.capture(b, region=(-215, 60, 150, 80), max_side=120)
+    assert "executed: key" in server.act(kind="key", keys=keys)
+    b.press.assert_called_once_with(keys)
+    assert frames.pending_click is None
+
+
+def test_pale_and_unfilled_node_hints_report_bounds_in_frame_pixels(session):
+    from PIL import ImageDraw
+    b, _, frames, _ = session
+    b.rendered = Image.new("RGB", (320, 160), "white")
+    draw = ImageDraw.Draw(b.rendered)
+    draw.polygon([(80, 22), (130, 55), (80, 88), (30, 55)], fill="#fff2cc")
+    draw.rectangle((194, 38, 284, 72), outline="black", width=2)
+    meta, _ = frames.capture(b, hints=False)
+    assert "[80,55] 30,22,130,88" in meta
+    assert "[239,55] 194,38,284,72" in meta
+    assert b.clicks == 0
