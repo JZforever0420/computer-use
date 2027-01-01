@@ -1030,3 +1030,175 @@ def test_disabling_pacing_does_not_allow_press_through_cover(mac):
         mac.invoke(ref)
     mac._as.AXUIElementPerformAction.assert_not_called()
     mac._gui.moveTo.assert_not_called()
+
+
+@pytest.fixture
+def selected_draft(mac):
+    """A nonempty UTF-16 selection, with an emoji before and inside it."""
+    api = mac._as
+    api.kAXValueCFRangeType = 4
+    api.AXValueGetValue = lambda value, kind, _: (True, value)
+    api.AXUIElementIsAttributeSettable.side_effect = lambda *args: (0, True)
+    field = api.nodes["field"]
+    field.update(AXValue="前🙂旧🙂后", AXSelectedTextRange=(3, 3))
+    mac.paced = False
+    return field
+
+
+@pytest.fixture
+def interrupted_edit(mac, selected_draft):
+    def interrupt(control, attr, value):
+        assert value == "🦊文abc"
+        selected_draft.update(AXValue="前🙂🦊文后", AXSelectedTextRange=(6, 0))
+        mac.stop_check = lambda: "stopped"
+        return 0
+
+    mac._as.AXUIElementSetAttributeValue.side_effect = interrupt
+    with pytest.raises(InterruptedError, match="Sent 1/1.*Do not replay"):
+        mac.type_text("🦊文abc")
+    mac.stop_check = None
+    return selected_draft
+
+
+def test_recovery_checks_actual_prefix_blocks_replay_and_accepts_explicit_suffix(mac, interrupted_edit):
+    write = mac._as.AXUIElementSetAttributeValue
+    mac.invalidate_observation()
+    hint = mac.recovery_hint()
+    assert "confirmed prefix 2/5 Unicode code points" in hint
+    assert all(fragment not in hint for fragment in ("前🙂", "旧", "🦊文", "abc", "后"))
+    with pytest.raises(RuntimeError, match="Do not replay") as exc:
+        mac.type_text("🦊文abc")
+    assert "🦊" not in str(exc.value)
+    write.assert_called_once()
+    assert mac.recovery_hint() == hint
+
+    def finish(control, attr, value):
+        assert value == "abc"
+        interrupted_edit.update(AXValue="前🙂🦊文abc后", AXSelectedTextRange=(9, 0))
+        return 0
+
+    write.side_effect = finish
+    assert "verified by field readback" in mac.type_text("abc")
+    assert write.call_count == 2 and mac.recovery_hint() == ""
+
+
+@pytest.mark.parametrize("node,attr,changed", [
+    ("app", "AXFocusedWindow", "other"),
+    ("app", "AXFocusedUIElement", "button"),
+    ("field", "AXWindow", "other"),
+    ("field", "AXProtectedContent", True),
+])
+def test_recovery_never_reads_an_unrelated_or_protected_field(mac, interrupted_edit, node, attr, changed):
+    api = mac._as
+    old = api.nodes[node].get(attr)
+    api.nodes[node][attr] = changed
+    api.AXUIElementCopyAttributeValue.reset_mock()
+    assert mac.recovery_hint() == ""
+    assert all(c.args[1] != "AXValue" for c in api.AXUIElementCopyAttributeValue.call_args_list)
+    api.nodes[node][attr] = old
+    assert "confirmed prefix 2/5" in mac.recovery_hint()
+    api.AXUIElementSetAttributeValue.assert_called_once()
+
+
+@pytest.mark.parametrize("value,selection", [
+    ("前🙂🦊文后", (5, 0)),  # caret drift
+    ("前🙂🦊文后", (6, 1)),  # active selection
+    ("前🙂🦊错后", (6, 0)),  # same length, different prefix
+    ("前🙂🦊文错", (6, 0)),  # unrelated surrounding edit
+    ("前🙂旧🙂后", (3, 3)),  # no observed edit
+    (None, (6, 0)),
+])
+def test_recovery_does_not_infer_progress_from_step_count(mac, interrupted_edit, value, selection):
+    interrupted_edit.update(AXValue=value, AXSelectedTextRange=selection)
+    hint = mac.recovery_hint()
+    assert "unconfirmed" in hint and "Do not replay" in hint and "/" not in hint
+    mac._as.AXUIElementSetAttributeValue.assert_called_once()
+
+
+def test_late_complete_readback_and_expired_recovery_do_not_write(mac, interrupted_edit, monkeypatch):
+    interrupted_edit.update(AXValue="前🙂🦊文abc后", AXSelectedTextRange=(9, 0))
+    assert "all 5/5 Unicode code points confirmed" in mac.recovery_hint()
+    with pytest.raises(RuntimeError, match="Do not replay"):
+        mac.type_text("🦊文abc")
+    monkeypatch.setattr("src.backends.macos.time", SimpleNamespace(monotonic=lambda: float("inf")))
+    assert mac.recovery_hint() == "" and mac._interrupted_input is None
+    mac._as.AXUIElementSetAttributeValue.assert_called_once()
+
+
+def test_ax_timeout_on_first_write_can_still_leave_a_readable_edit(mac, selected_draft):
+    def timeout(control, attr, value):
+        selected_draft.update(AXValue="前🙂X后", AXSelectedTextRange=(4, 0))
+        return mac._as.kAXErrorCannotComplete
+
+    mac._as.AXUIElementSetAttributeValue.side_effect = timeout
+    with pytest.raises(RuntimeError, match="outcome unknown.*Do not replay") as exc:
+        mac.type_text("XYZ")
+    assert not isinstance(exc.value, TargetUnavailable)
+    assert "confirmed prefix 1/3" in mac.recovery_hint()
+    mac._as.AXUIElementSetAttributeValue.assert_called_once()
+    mac._as.CGEventPost.assert_not_called()
+
+
+@pytest.mark.parametrize("typed,after", [("X", "abX"), ("a", "aaa")])
+def test_readback_rejects_an_insertion_at_the_wrong_location(mac, selected_draft, typed, after):
+    selected_draft.update(AXValue="ab" if typed == "X" else "aa", AXSelectedTextRange=(0, 0))
+
+    def misplaced(control, attr, value):
+        selected_draft.update(AXValue=after, AXSelectedTextRange=(3, 0))
+        return 0
+
+    mac._as.AXUIElementSetAttributeValue.side_effect = misplaced
+    with pytest.raises(RuntimeError, match="readback mismatch") as exc:
+        mac.type_text(typed)
+    assert not isinstance(exc.value, TargetUnavailable)
+    assert "unconfirmed" in mac.recovery_hint()
+    mac._as.AXUIElementSetAttributeValue.assert_called_once()
+
+
+@pytest.mark.parametrize("selection", [(2, 0), (3, 2), (0, 99)])
+def test_invalid_utf16_selection_never_dispatches(mac, selected_draft, selection):
+    selected_draft["AXSelectedTextRange"] = selection
+    with pytest.raises(TargetUnavailable, match="selection"):
+        mac.type_text("new")
+    assert mac.recovery_hint() == ""
+    mac._as.AXUIElementSetAttributeValue.assert_not_called()
+    mac._as.CGEventPost.assert_not_called()
+
+
+def test_quartz_progress_only_after_original_window_and_caret_return(mac, selected_draft):
+    api = mac._as
+    api.AXUIElementIsAttributeSettable.side_effect = lambda *args: (0, False)
+
+    def lose_window(tap, event):
+        if not event["down"]:
+            selected_draft.update(AXValue="前🙂🦊后", AXSelectedTextRange=(5, 0))
+            api.nodes["app"]["AXFocusedWindow"] = "other"
+
+    api.CGEventPost.side_effect = lose_window
+    with pytest.raises(RuntimeError, match="Sent 1/1.*Do not replay"):
+        mac.type_text("🦊文abc")
+    assert mac.recovery_hint() == ""
+    api.nodes["app"]["AXFocusedWindow"] = "window"
+    selected_draft["AXSelectedTextRange"] = (0, 0)
+    assert "unconfirmed" in mac.recovery_hint()
+    selected_draft["AXSelectedTextRange"] = (5, 0)
+    assert "confirmed prefix 1/5" in mac.recovery_hint()
+    assert api.CGEventPost.call_count == 2
+
+
+@pytest.mark.parametrize("missing", ["AXSelectedTextRange", "AXWindow"])
+def test_missing_original_anchor_prevents_recovery_and_native_errors_are_redacted(
+    mac, selected_draft, missing
+):
+    selected_draft.pop(missing)
+
+    def failed(control, attr, value):
+        selected_draft.update(AXWindow="window", AXValue="前🙂X后", AXSelectedTextRange=(4, 0))
+        raise mac._objc_error("native error echoing " + value)
+
+    mac._as.AXUIElementSetAttributeValue.side_effect = failed
+    with pytest.raises(RuntimeError, match="Do not replay") as error:
+        mac.type_text("XYZ")
+    assert "XYZ" not in str(error.value)
+    assert mac.recovery_hint() == ""
+    mac._as.AXUIElementSetAttributeValue.assert_called_once()

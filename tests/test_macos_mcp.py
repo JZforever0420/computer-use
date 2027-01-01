@@ -96,8 +96,8 @@ def test_mac_vision_reuses_checked_frame_and_limits_scope():
     call(frame=frames.last_id, region=[50, 30, 80, 40])
     backend.capture.assert_called_with((-300, 80, 160, 80))
     backend.window_matches.return_value = False
-    with pytest.raises(ToolError, match="Window mismatch"):
-        call(window="Other")
+    mismatch = call(window="Other")
+    assert "Window mismatch" in mismatch[0].text and "REPLAN" in mismatch[0].text
     assert not frames.last_id
     config.agent.vision = False
     with pytest.raises(ToolError, match="Image capture disabled"):
