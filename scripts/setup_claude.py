@@ -20,6 +20,7 @@ SERVER_NAME = "computer"
 # Exact unmodified Mac skill shipped before switch_app (release 6201192).
 _PREVIOUS_MAC_SKILL = "3bacbc1aee3022012f3294819cb4198e1631e4b8fea4af16075b78b22f378967"
 _SWITCH_MAC_SKILL = "5b5a8986709fa94558453233acb9d70f2c4aa677e1c39d9131f7e642c58db8f2"  # 312d2d3
+_RECOVERY_MAC_SKILL = "4782eba74df9a238d4326a6b3f0dd1d12a213b7c1f282bdc83f59dddfe3d5a7e"  # 108a679
 ENTRY = {
     "command": sys.executable,
     "args": ["-I", "-X", "utf8", str(Path(__file__).with_name("claude_mcp.py").resolve())],
@@ -114,7 +115,9 @@ def install_skill(path: Path, source: Path, *, check_only: bool = False):
             return
         if (
             sys.platform != "darwin" or source.name != "macos.md"
-            or hashlib.sha256(old).hexdigest() not in {_PREVIOUS_MAC_SKILL, _SWITCH_MAC_SKILL}
+            or hashlib.sha256(old).hexdigest() not in {
+                _PREVIOUS_MAC_SKILL, _SWITCH_MAC_SKILL, _RECOVERY_MAC_SKILL,
+            }
         ):
             raise ValueError(f"A different computer-use Skill exists at {path}. No changes made.")
         if not check_only:
