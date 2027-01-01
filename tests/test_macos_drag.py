@@ -531,3 +531,238 @@ def test_pixel_change_before_motion_gives_observation_only_in_original_context(s
         assert not frames.last_id and isinstance(result, str)
         assert result.startswith("STOPPED" if case == "esc" else "NOT EXECUTED")
         assert len(full) == (2 if case == "late" else 1)
+
+
+@pytest.fixture
+def batch(session):
+    b, agent, frames, _ = session
+    # A 160x80 frame on a 320x160 document whose origin is on a secondary display.
+    steps = [
+        dict(kind="drag", point=[16, 25], end_point=[56, 25], target="first box"),
+        dict(kind="drag", point=[98, 54], end_point=[140, 54], target="second box"),
+    ]
+    args = dict(kind="batch", frame=frames.last_id, steps=steps)
+    points = frames.map_points(b, frames.last_id, [s["end_point"] for s in steps])
+    b.focus_token = lambda: "field"
+    b.require_key_focus = Mock()
+    b.check_batch_window = Mock()
+    frames.frame_focus = frames.last_id, "field"
+    wait = agent._wait
+    agent._wait = lambda delay: wait(0)  # skip animation time, retain Esc
+    sent = []
+
+    def place(point):
+        sent.append(point)
+        b.position_now = point
+        x, y = point[0] + 300, point[1] - 10
+        b.rendered.paste("red", (x - 13, y - 13, x + 14, y + 14))
+
+    def drag(end, *, verify):
+        verify()
+        place(end)
+
+    b.drag_current = drag
+    b.click_current = lambda: place(b.position())
+    return SimpleNamespace(b=b, agent=agent, frames=frames, args=args, sent=sent, ends=points)
+
+
+def _batch_message(result):
+    return result[0] if isinstance(result, list) else result
+
+
+@pytest.mark.parametrize("reuse_palette", [True, False])
+def test_batch_dispatches_each_drag_once_and_expires_the_original_image(batch, reuse_palette):
+    if reuse_palette:
+        batch.args["steps"][1]["point"] = batch.args["steps"][0]["point"]
+    text, image = server.act(**batch.args)
+    assert "executed: batch" in text and "completed=2/2" in text
+    assert batch.frames.last_id != batch.args["frame"] and f"frame={batch.frames.last_id}" in text
+    with Image.open(io.BytesIO(image.data)) as png:
+        for step in batch.args["steps"]:
+            assert png.getpixel(tuple(step["end_point"])) == (255, 0, 0)
+    assert "REPLAN" in _batch_message(server.act(**batch.args))
+    assert batch.sent == batch.ends
+
+
+@pytest.mark.parametrize("change", [
+    "pixels", "hit", "labels", "focus", "window", "pointer", "esc", "uncertain", "no_effect",
+])
+def test_batch_never_rebinds_or_replays_after_change(batch, change):
+    b = batch.b
+    first, second = batch.ends
+    initial = b.rendered.copy()
+    drag, identity = b.drag_current, b.pointer_identity
+
+    def dispatch(end, *, verify):
+        drag(end, verify=verify)
+        if change == "pixels":
+            b.rendered.putpixel((second[0] + 300, second[1] - 10), (1, 2, 3))
+        elif change == "hit":
+            b.pointer_identity = lambda p: {**identity(p), "hit": "new"} if p == second else identity(p)
+        elif change == "labels":
+            b.point_labels = lambda p: ("different",) if p == second else b.labels
+        elif change == "focus":
+            b.focus_token = lambda: "other"
+        elif change == "window":
+            b.state += 1
+        elif change == "pointer":
+            b.position_now = (1, 2)
+        elif change == "esc":
+            batch.agent.stop_event.set()
+        elif change == "uncertain":
+            raise RuntimeError("dispatch uncertain")
+        elif change == "no_effect":
+            b.rendered = initial
+
+    b.drag_current = dispatch
+    text = _batch_message(server.act(**batch.args))
+    assert batch.sent == [first] and batch.frames.last_id != batch.args["frame"]
+    assert "completed=" in text and ("REPLAN" in text or "STOPPED" in text)
+    if change in ("pixels", "hit", "labels"):
+        assert "completed=1/2" in text
+    if change == "uncertain":
+        assert "UNVERIFIED" in text and "completed=0/2" in text
+    if change == "esc":
+        assert "STOPPED" in text
+    if change == "pointer":
+        assert b.position() == (1, 2)
+
+
+def test_batch_rechecks_the_second_drop_after_hover(batch):
+    b = batch.b
+    move = b.move_to
+
+    def hover(x, y):
+        move(x, y)
+        if batch.sent:
+            b.target = "different control"
+
+    b.move_to = hover
+    text = _batch_message(server.act(**batch.args))
+    assert "completed=1/2" in text and "REPLAN" in text
+    assert batch.sent == batch.ends[:1]
+
+
+@pytest.mark.parametrize("case", [
+    "unsafe", "sheet", "expired", "force", "outside", "overlap", "focus", "nested_force", "key",
+])
+def test_batch_checks_the_entire_plan_before_moving(batch, case):
+    b, args = batch.b, batch.args
+    b.move_to = Mock(wraps=b.move_to)
+    if case == "unsafe":
+        b.point_labels = lambda p: ("Delete",) if p == batch.ends[1] else b.labels
+    elif case == "sheet":
+        b.check_batch_window.side_effect = TargetUnavailable("attached sheet")
+    elif case == "expired":
+        batch.frames._clock = lambda: float("inf")
+    elif case == "force":
+        args["force"] = True
+    elif case == "overlap":
+        args["steps"][1]["point"] = args["steps"][0]["end_point"]
+    elif case == "focus":
+        batch.frames.frame_focus = None
+    elif case == "nested_force":
+        args["steps"][1]["force"] = True
+    elif case == "key":
+        args["steps"][1] = dict(kind="key", keys=["enter"])
+    else:
+        args["steps"][1]["end_point"] = [160, 54]
+    text = _batch_message(server.act(**args))
+    assert "executed: batch" not in text and not batch.sent
+    b.move_to.assert_not_called()
+    if case == "unsafe":
+        assert "BLOCKED" in text
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="Mac MCP schema")
+def test_batch_over_mcp_keeps_post_click_delete_guard(batch):
+    from mcp.shared.memory import create_connected_server_and_client_session
+
+    batch.args["steps"][1] = dict(kind="click", point=[140, 54], target="second box")
+
+    async def run():
+        async with create_connected_server_and_client_session(server.mcp) as client:
+            tools = (await client.list_tools()).tools
+            schema = next(t.inputSchema for t in tools if t.name == "act")
+            assert "steps" in schema["properties"]
+            result = await client.call_tool("act", batch.args)
+            assert not result.isError
+            text, image = result.content
+            assert "completed=2/2" in text.text and image.mimeType == "image/png"
+            assert batch.sent == batch.ends
+
+    asyncio.run(run())
+    batch.b.press = Mock()
+    denied = server.act(kind="key", keys=["delete"])
+    assert "NOT EXECUTED" in denied and "selection" in denied
+    batch.b.press.assert_not_called()
+
+
+def test_batch_checks_takeover_during_the_indicator_delay(batch):
+    def take_over(action, element):
+        if batch.sent:
+            batch.b.position_now = (99, 90)
+
+    batch.agent._indicate = take_over
+    result = _batch_message(server.act(**batch.args))
+    assert "STOPPED" in result and "completed=1/2" in result
+    assert batch.sent == batch.ends[:1] and batch.b.position() == (99, 90)
+
+
+def test_batch_allows_a_steady_source_but_does_not_reuse_a_changed_one(batch):
+    steps = batch.args["steps"]
+    steps[1]["point"] = steps[0]["point"]
+    steps.append(dict(kind="drag", point=steps[0]["point"], end_point=[140, 16], target="third"))
+    drag = batch.b.drag_current
+
+    def change_source(end, *, verify):
+        drag(end, verify=verify)
+        if len(batch.sent) == 2:
+            batch.b.rendered.putpixel((33, 51), (255, 255, 255))
+
+    batch.b.drag_current = change_source
+    result = _batch_message(server.act(**batch.args))
+    assert "completed=2/3" in result and "REPLAN" in result
+    assert batch.sent == batch.ends
+
+
+@pytest.mark.parametrize("outcome", ["stable", "label", "hit", "stop"])
+def test_hover_settles_each_ax_endpoint_without_rebinding(batch, outcome):
+    b, agent = batch.b, batch.agent
+    initial, identity, labels = b.drag_current, b.pointer_identity, b.point_labels
+    state = dict(hover=False, queried=None, settled=None)
+
+    def read_labels(p):
+        state["queried"] = p
+        if state["hover"] and outcome == "label":
+            return ("changed control",)
+        return labels(p)
+
+    def settle(seconds):
+        if state["hover"] and seconds == 0.04:
+            state["settled"] = state["queried"]
+            if outcome == "stop":
+                agent.stop_event.set()
+        wait(0)
+
+    def current(p):
+        if state["hover"] and (state["settled"] != p or outcome == "hit"):
+            return {**identity(p), "hit": "another element"}
+        return identity(p)
+
+    def drag(end, *, verify):
+        state.update(hover=True, settled=None)
+        try:
+            initial(end, verify=verify)
+        finally:
+            state["hover"] = False
+
+    wait = agent._wait
+    b.point_labels, b.pointer_identity, agent._wait = read_labels, current, settle
+    b.drag_current = drag
+    message = _batch_message(server.act(**batch.args))
+    if outcome == "stable":
+        assert "completed=2/2" in message and batch.sent == batch.ends
+    else:
+        assert ("STOPPED" if outcome == "stop" else "REPLAN") in message
+        assert not batch.sent

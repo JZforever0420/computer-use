@@ -444,3 +444,38 @@ def test_switched_field_and_empty_status_are_one_observation(document, change):
         else:
             assert f"empty={change == 'empty'}" in status
             assert b._field_sizes[ref] == (0 if change == "empty" else 13)
+
+
+@pytest.mark.parametrize("case", ["ok", "stale", "focus", "selection", "unconfirmed", "changed"])
+def test_type_with_inline_frame_keeps_original_field_and_readback_checks(document, case):
+    b, _, frames, m = document
+    asyncio.run(m.call_tool("vision", {}))
+    field = mcp_server._snapshot.elements[0]
+    frame = frames.last_id
+    if case == "stale":
+        frames.clear()
+    if case == "focus":
+        b._as.nodes["app"]["AXFocusedUIElement"] = "button"
+    if case == "selection":
+        b._as.nodes["field"]["AXSelectedTextRange"] = (0, 2)
+    else:
+        def send(text, element_id):
+            if case == "changed":
+                b._as.nodes["app"]["AXFocusedUIElement"] = "button"
+            return "readback unconfirmed" if case == "unconfirmed" else "verified by field readback"
+        b.type_text = Mock(side_effect=send)
+    data = dict(kind="type", frame=frame, target=field.id, text="abc", next_frame=True)
+    result = mcp_server.act(**data)
+    if case in ("stale", "focus", "selection"):
+        assert result.startswith("NOT EXECUTED")
+        b._as.CGEventPost.assert_not_called()
+        if case != "selection":
+            b.type_text.assert_not_called()
+        return
+    if case == "ok":
+        assert result[0].startswith("executed: type") and result[1].data.startswith(b"\x89PNG")
+        assert frames.last_id and frames.last_id != frame
+    else:
+        assert isinstance(result, str) and "REPLAN" in result and not frames.last_id
+    assert "NOT EXECUTED" in mcp_server.act(**data)
+    b.type_text.assert_called_once_with("abc", element_id=field.id)
