@@ -88,8 +88,12 @@ class EdgeView:
         self.enabled = enabled
         self.max_items = max_items
         self.templates_dir = templates_dir
-        self.previous = None
         self._refs = itertools.count(1)
+        self.reset_window()
+
+    def reset_window(self):
+        """Forget previous pixels and control comparisons without recycling refs."""
+        self.previous = None
         self._before = None
         self._last_evidence = None
 

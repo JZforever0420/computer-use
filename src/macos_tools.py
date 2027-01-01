@@ -1,4 +1,4 @@
-"""Foreground vision and explicit, single-permission requests for macOS."""
+"""Guarded window selection, foreground vision and permission requests on macOS."""
 
 from __future__ import annotations
 
@@ -6,6 +6,7 @@ from typing import Literal
 
 from mcp.server.fastmcp import Image
 
+from .execution import TargetUnavailable
 from .vision_frames import VisionFrames
 
 Permission = Literal["accessibility", "screen_recording", "input_monitoring"]
@@ -30,8 +31,35 @@ def _prompt(permission: Permission):
         raise ValueError("Unknown macOS permission")
 
 
-def register(mcp, get_agent, reset_snapshot, config):
+def register(mcp, get_agent, reset_snapshot, config, *, arm=None, disarm=None):
     frames = VisionFrames()
+
+    @mcp.tool()
+    def switch_app(bundle_id: str, title: str = "") -> str:
+        """切换到 Mac 上已经打开的应用窗口。例如文本编辑 TextEdit 的 bundle_id
+        为 com.apple.TextEdit。Activate one running app by exact macOS bundle ID.
+        Use the exact full title if known or if there is more than one window.
+        Does not launch, type, or capture the screen. Observe again before input.
+        A failed switch blocks other windows. Pass an empty bundle_id and no
+        title to release the selection when the task is over.
+        """
+        agent = get_agent()
+        if reason := agent._stop_reason():
+            return f"STOPPED: {reason}. Wait for the user's instruction."
+        reset_snapshot()
+        frames.clear()
+        agent.pointer_guard.clear()
+        agent.view.reset_window()
+        agent.backend.begin_switch()
+        try:
+            if arm and bundle_id:
+                arm(agent)
+            return agent.backend.switch_app(bundle_id, title)
+        except TargetUnavailable as exc:
+            return f"NOT READY: {exc} Do not send input."
+        finally:
+            if disarm and bundle_id:
+                disarm(agent)
 
     @mcp.tool()
     def request_access(prompt: Permission | None = None) -> dict[str, bool]:

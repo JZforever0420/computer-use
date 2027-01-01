@@ -233,7 +233,10 @@ def act(
     """Computer Use 操作电脑、点击、输入、滚动、等待或按快捷键。click or move by exact target name
     or current ref. Optional click gesture: right, middle, double or triple. buttons
     batches 2..12 names on one fixed panel. For typing use type at verified focus.
-    On Mac, type uses visible paced input and pointer moves are smooth by default.
+    On Mac, even for 逐字输入 / character-by-character typing, pass the entire
+    intended string to ONE type call. The Mac types each character locally.
+    Each input expires all refs. Never send separate tool calls per letter.
+    Pointer moves are smooth by default.
     set_value replaces the whole field in one operation. key takes one chord
     in keys (e.g. ["command","f"] on macOS), scroll takes target and amount,
     wait takes seconds. window guards a title fragment or ref. check looks for
@@ -377,6 +380,8 @@ def act(
         )
         if record.feedback:
             result += " " + record.feedback
+        if sys.platform == "darwin" and action.kind == "type":
+            result += " Refs expired. Do not retype. For further input, observe again and send only the remaining text in one type call."
         result += tab_feedback(agent.backend, focus, agent._wait)
         if expired_frame:
             result += f" Frame {expired_frame} expired after input."
@@ -448,7 +453,9 @@ if sys.platform == "win32":
 elif sys.platform == "darwin":
     from .macos_tools import register
 
-    _mac_frames = register(mcp, lambda: _get_agent(), _reset_snapshot, _config)
+    _mac_frames = register(
+        mcp, lambda: _get_agent(), _reset_snapshot, _config, arm=_arm_cross, disarm=_disarm
+    )
 
 
 def _step_result(record):
