@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, replace
 from math import dist
+from time import monotonic
 from zlib import crc32
 
 import numpy as np
@@ -14,7 +15,13 @@ from .pointer_guard import _appearance_matches, _Patch, pointer_identity
 from .safety import RiskLevel, SafetyPolicy
 from .skill import is_ref
 from .vision_frames import VisionFrames, check_window
-from .win_visual import button_hints, conflict, projected_icons, straight_lines
+from .win_visual import (
+    button_hints,
+    conflict,
+    hollow_handle,
+    projected_icons,
+    visual_hints,
+)
 
 _TILE = 32
 
@@ -52,12 +59,26 @@ class Evidence:
 
 class WindowsFrames(VisionFrames):
     def __init__(self, **options):
-        super().__init__(fingerprint=_tiles, image_hint=straight_lines, **options)
+        super().__init__(fingerprint=_tiles, image_hint=visual_hints, **options)
         self.evidence = None
+        self.pending_edit = False
 
     def clear(self):
         super().clear()
         self.evidence = None
+        self.pending_edit = False
+
+    def review_escape(self, keys):
+        # This concerns only model-generated plain Escape, never a user's
+        # stop hotkey. An intentional cancellation can be requested again.
+        if self.pending_edit and keys and [k.casefold() for k in keys] in (["esc"], ["escape"]):
+            self.pending_edit = False
+            return (
+                "NOT EXECUTED: endpoint handles suggest a pending edit. Escape may discard it. "
+                "Verify the visible result and commit the edit if it must remain. "
+                "Repeat Escape only to intentionally cancel."
+            )
+        return ""
 
     def capture(self, backend, **options):
         show_controls = options.pop("show_controls", True)
@@ -145,7 +166,10 @@ class WindowsFrames(VisionFrames):
             if crop is None and (state.bounds, state.size) != (fresh.bounds, fresh.size):
                 raise RuntimeError("Image scale changed")
             if crop:
-                info += " Local result only. Coordinates now refer to this crop."
+                info += (
+                    " Local result includes all requested drag paths. Coordinates now refer to this crop."
+                    " If the output is clear, continue without taking another image."
+                )
             return [
                 message + "\n" + info + " Inspect this new result directly.",
                 Image(data=png, format="png"),
@@ -254,6 +278,8 @@ class ImageActions:
         self.dispatched = False
         self.completed = 0
         self.caption = None
+        self.icon_at_point = None
+        self.handles = False
 
     def guard(self, *, cursor=False):
         self.agent._wait(0)
@@ -299,6 +325,19 @@ class ImageActions:
                     icons = projected_icons(self.b.icon_controls(), source.state)
                     if warning := conflict(points[0], step.target, caption, icons, source.state):
                         raise RuntimeError(warning)
+                    if not batch and not caption:
+                        # A graphical control can expose its name on a parent
+                        # while hit testing returns an unnamed child.
+                        x, y = points[0]
+                        matches = {
+                            icon.label
+                            for icon in icons
+                            if icon.bounds[0] <= x < icon.bounds[2]
+                            and icon.bounds[1] <= y < icon.bounds[3]
+                            and icon.label.casefold() in step.target.casefold()
+                        }
+                        if len(matches) == 1:
+                            self.icon_at_point = matches.pop()
             plans.append(Planned(step, points, hits, labels))
         self.guard(cursor=True)
         return plans
@@ -418,14 +457,39 @@ class ImageActions:
                 self.focus = actual
         if batch:
             self.b.check_batch_window()
-            after, _ = self.capture([end])
-            if all(at_press[k] == v for k, v in after.items()):
+            after, patches = self.capture(points)
+            self.handles = kind == "drag" and all(hollow_handle(patches[p].rgb) for p in points)
+            if all(at_press[k] == after[k] for k in _nearby(self.source.state, end)):
                 raise RuntimeError("No visible change near the landing.")
             self.guard(cursor=True)
         self.completed += 1
         self.dispatched = False
 
     def run(self, frame, steps, batch, feedback, *, verify=False):
+        started = monotonic()
+        self.interruption = None
+        result = self._execute(frame, steps, batch, feedback, verify=verify)
+        if hasattr(self.bridge, "_log"):
+            text = result[0] if isinstance(result, list) else result
+            try:
+                self.bridge._log(
+                    self.agent,
+                    "image_action",
+                    action="batch" if batch else steps[0].kind,
+                    requested=len(steps),
+                    completed=self.completed,
+                    unverified=self.dispatched,
+                    returned_image=isinstance(result, list),
+                    status=text.partition(":")[0],
+                    stop_source=self.interruption,
+                    ms=round((monotonic() - started) * 1000),
+                )
+            except OSError:
+                # A log write failure does not undo the gesture.
+                pass
+        return result
+
+    def _execute(self, frame, steps, batch, feedback, *, verify):
         total = len(steps)
         try:
             if self.agent.pointer_guard.point is not None:
@@ -446,12 +510,19 @@ class ImageActions:
             if self.caption is not None:
                 if self.caption:
                     result += f" Native control at press: {self.caption!r}. Check it against the intended control."
+                elif self.icon_at_point:
+                    result += f" The point was inside the bounds of {self.icon_at_point!r}. Verify its state if needed."
                 else:
                     result += " No named native control at press. Inspect the result before assuming selection."
+            if not batch and not feedback:
+                result += " Image ID expired. If you need another view, use vision without frame."
             if not batch and (verify or steps[0].kind == "drag"):
                 self.agent._wait(0.15)
                 self.source.guard(self.b, self.window)
-                after, _ = self.capture(plans[0].points)
+                after, patches = self.capture(plans[0].points)
+                self.handles = steps[0].kind == "drag" and all(
+                    hollow_handle(p.rgb) for p in patches.values()
+                )
                 changed = sum(self.source.state.tiles[k] != v for k, v in after.items())
                 result += f" Local change in {changed}/{len(after)} target tiles."
                 if not changed and steps[0].kind == "drag":
@@ -463,7 +534,24 @@ class ImageActions:
             if self.dispatched:
                 progress += f" Step {self.completed + 1} UNVERIFIED, possibly dispatched."
             if isinstance(exc, InterruptedError) or self.agent._stop_reason():
-                return f"STOPPED: {progress} Wait for user instruction."
+                if self.agent._stop_reason():
+                    self.interruption = getattr(self.agent, "stop_source", None) or "stop_signal"
+                elif "Pointer moved" in str(exc):
+                    self.interruption = "pointer_motion"
+                elif "occluded" in str(exc) or "window" in str(exc).lower():
+                    self.interruption = "window_changed"
+                elif "already held" in str(exc):
+                    self.interruption = "held_input"
+                else:
+                    self.interruption = "interrupted"
+                # A pointer mismatch can be detected in the native motion
+                # loop without a hotkey event. Keep the next tool stopped too.
+                if not self.agent._stop_reason():
+                    self.agent.stop_source = self.interruption
+                    self.agent.stop_event.set()
+                self.frames.clear()
+                self.agent.pointer_guard.clear()
+                return f"STOPPED: {progress} Source={self.interruption}. Wait for user instruction."
             if isinstance(exc, PermissionError):
                 return f"BLOCKED: {progress} {exc}"
             status = "PARTIAL" if self.completed or self.dispatched else "NOT EXECUTED"
@@ -473,12 +561,16 @@ class ImageActions:
                 return result
         finally:
             self.bridge.active = False
+        if self.handles:
+            result += " Endpoint handles visible. Escape may discard the last edit. Verify it is committed before saving."
         if feedback or batch:
-            auto = feedback == "auto" or (batch and not feedback)
+            auto = feedback == "auto" or (
+                batch and not feedback and self.config.agent.windows_batch_feedback == "auto"
+            )
             crop = None
             if auto and self.completed == total and all(p.step.kind == "drag" for p in plans):
                 crop = drag_crop(self.source.state, [pt for plan in plans for pt in plan.points])
-            return self.frames.feedback(
+            answer = self.frames.feedback(
                 self.agent,
                 self.source,
                 self.window,
@@ -487,6 +579,9 @@ class ImageActions:
                 auto=auto,
                 region=crop,
             )
+            self.frames.pending_edit = self.handles and isinstance(answer, list)
+            return answer
+        self.frames.pending_edit = self.handles
         return result
 
 

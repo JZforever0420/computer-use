@@ -487,3 +487,19 @@ def test_only_verified_same_owner_dialog_gets_a_non_activating_hint(desktop, cas
     else:
         assert not hint and not app._refs
     assert not desktop.events
+
+
+def test_current_ref_requires_exact_foreground_and_preserves_other_refs(desktop):
+    a = desktop.add(1, "Canvas")
+    other = desktop.add(2, "Notes")
+    desktop.foreground = a.hwnd
+    known = app.refreshed_ref(other)
+    binding = a.hwnd, a.pid
+    ref = app.active_ref(binding, a.title)
+    assert ref and app.active_ref(binding, a.title) == ref
+    assert app.find_window(known) == other.hwnd
+    assert app.active_ref(binding, "Can") == ""
+    assert app.active_ref((a.hwnd, a.pid + 1), a.title) == ""
+    desktop.foreground = other.hwnd
+    assert app.active_ref(binding, a.title) == ""
+    assert not desktop.events

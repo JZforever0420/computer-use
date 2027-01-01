@@ -617,3 +617,136 @@ def test_missing_key_diagnostic_precedes_feedback_and_keeps_valid_frame(scene):
     with pytest.raises(Exception, match="missing keys"):
         tool("gesture", action="key", modifiers=["ctrl"], **args)
     assert not scene.b.typed and scene.frames.last_id == scene.frame
+
+
+def test_selection_handles_are_not_a_reason_to_drop_a_segment():
+    from src.win_visual import straight_lines
+
+    im = Image.new("RGB", (580, 360), "white")
+    drawer = ImageDraw.Draw(im)
+    for y, end in [(45, 510), (150, 360), (255, 180)]:
+        drawer.line([(40, y), (end, y)], fill="black", width=3)
+    for x in (40, 180):
+        drawer.rectangle((x - 4, 251, x + 4, 259), fill="white", outline="black")
+    hint = straight_lines(im)
+    assert "(255, 40, 180)" in hint and "(150, 40, 360)" in hint
+    drawer.rectangle((40, 305, 430, 316), outline="black")
+    assert "310," not in straight_lines(im)
+
+
+def test_controlled_full_feedback_retains_window_for_same_drag_batch(scene):
+    s._config.agent.windows_batch_feedback = "full"
+    scene.steps = [
+        {"kind": "drag", "point": [50, y], "end_point": [115, y], "target": "move"}
+        for y in (21, 66)
+    ]
+    reply = batch(scene)
+    assert token(reply) != scene.frame and scene.frames.evidence.full
+    assert scene.frames.evidence.state.size == (240, 120)
+
+
+@pytest.mark.parametrize("reason", ["pointer_motion", "hotkey", "physical_input"])
+def test_interruption_log_distinguishes_input_without_storing_content(scene, reason):
+    import json
+
+    def after(b):
+        if reason == "pointer_motion":
+            b.cursor = (-199, 62)
+        else:
+            scene.agent.stop_source = reason
+            scene.agent.stop_event.set()
+
+    scene.b.change = after
+    scene.steps[0]["target"] = "private test description"
+    text = batch(scene)[0].text
+    assert "STOPPED" in text and f"Source={reason}" in text
+    event = json.loads(
+        (scene.agent.output_dir / "interaction.jsonl").read_text(encoding="utf8").splitlines()[-1]
+    )
+    assert event["stop_source"] == reason and event["unverified"]
+    assert "private" not in str(event) and "points" not in event
+    assert len(scene.b.presses) == 1
+
+
+@pytest.mark.parametrize("failure", [False, True])
+def test_confirmed_save_does_not_repeat_when_refreshing_title(scene, monkeypatch, failure):
+    from src import save_dialog
+
+    scene.b.binding = (14, 29)
+    scene.b.release_binding = Mock()
+    scene.b.changed_title_hint = Mock(
+        side_effect=OSError("gone") if failure else None, return_value=" Current ref=w90."
+    )
+    open_dialog = Mock()
+    save = Mock(return_value="executed: saved file")
+    monkeypatch.setattr(save_dialog, "open_save_dialog", open_dialog)
+    monkeypatch.setattr(save_dialog, "save_as", save)
+    result = tool("save_as", title="w42", path="sample.png")[0].text
+    assert result.startswith("executed: saved") and ("ref=w90" in result) == (not failure)
+    open_dialog.assert_called_once()
+    save.assert_called_once()
+    scene.b.release_binding.assert_called_once()
+
+
+def test_pending_endpoint_handles_warn_only_before_a_model_escape(scene):
+    def show_handles(b):
+        if len(b.presses) < 2:
+            return
+        pen = ImageDraw.Draw(b.image)
+        for x, y in [(-319, 161), (1, 161)]:
+            x, y = x + 400, y - 20
+            pen.rectangle((x - 5, y - 5, x + 5, y + 5), outline="black", fill="white")
+
+    scene.b.change = show_handles
+    reply = batch(scene)
+    assert "Endpoint handles" in reply[0].text
+    new = token(reply)
+    result = tool("act", kind="key", keys=["Escape"])
+    assert "NOT EXECUTED" in result[0].text and not scene.b.typed
+    assert scene.frames.last_id == new
+    assert tool("act", kind="key", keys=["esc"])[0].text.startswith("executed")
+    assert scene.b.typed == [["esc"]]
+
+
+@pytest.mark.parametrize("case", ["filled", "line", "light outline", "dark outline"])
+def test_only_outline_near_the_actual_endpoint_is_an_edit_handle(case):
+    import numpy as np
+
+    from src.win_visual import hollow_handle
+
+    dark = case == "light outline"
+    picture = Image.new("RGB", (65, 49), "black" if dark else "white")
+    pen = ImageDraw.Draw(picture)
+    fg = "white" if dark else "black"
+    if case == "line":
+        pen.line((0, 24, 32, 24), fill=fg, width=4)
+    else:
+        pen.rectangle((28, 20, 36, 28), outline=fg, fill=fg if case == "filled" else None, width=2)
+    assert hollow_handle(np.asarray(picture)) == case.endswith("outline")
+
+
+@pytest.mark.parametrize("background,panel", [("#ababab", "white"), ("#555555", "black")])
+def test_inset_bounds_skip_ambiguous_or_clipped_panels(background, panel):
+    from src.win_visual import surface_hint
+
+    im = Image.new("RGB", (640, 400), background)
+    assert surface_hint(im) == ""
+    pen = ImageDraw.Draw(im)
+    pen.rectangle((90, 80, 320, 295), fill=panel)
+    assert "[90,80] to [320,295]" in surface_hint(im)
+    pen.rectangle((370, 60, 560, 273), fill=panel)
+    assert not surface_hint(im)
+    pen.rectangle((0, 0, 639, 399), fill=panel)
+    assert not surface_hint(im)
+
+
+def test_independent_pointer_stop_latches_for_followup_tools_until_resume(scene):
+    scene.b.change = lambda b: setattr(b, "cursor", (-197, 18))
+    assert batch(scene)[0].text.startswith("STOPPED")
+    assert "pointer motion" in tool("act", kind="key", keys=["enter"])[0].text
+    assert tool("observe", mode="tree")[0].text.startswith("STOPPED")
+    assert not scene.b.typed
+    scene.b.observe = Mock(return_value=Observation())
+    tool("observe", mode="tree", resume=True)
+    assert not scene.agent.stop_event.is_set() and not scene.frames.last_id
+    assert tool("act", kind="key", keys=["left"])[0].text.startswith("executed:")

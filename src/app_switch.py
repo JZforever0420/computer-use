@@ -169,6 +169,24 @@ def refreshed_ref(original: _Window) -> str:
     return ref
 
 
+def active_ref(binding, title: str) -> str:
+    """Name only the exact, already selected foreground window. Do not activate by substring."""
+    if not binding:
+        return ""
+    try:
+        hwnd, pid = binding
+        item = _describe(hwnd)
+        if item.pid != pid or item.title != title or not visible_target(hwnd):
+            return ""
+        ref = next((key for key, value in _refs.items() if value == item), None)
+        ref = ref or refreshed_ref(item)
+        if _refs.get(ref) == item and visible_target(hwnd) and _describe(hwnd) == item:
+            return ref
+    except (RuntimeError, *_ERRORS):
+        return ""
+    return ""
+
+
 def owned_dialog_hint(owner: int, pid: int, hwnd: int) -> str:
     """Distinguish an owned modal from unrelated focus loss without adopting it."""
     if not hwnd or hwnd == owner:

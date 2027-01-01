@@ -203,6 +203,12 @@ def register(mcp, get_agent, arm, disarm, interaction=None):
                 ):
                     agent.pointer_guard.clear()
                 agent.backend.check_access("read")
+                if getattr(agent.backend, "binding", None):
+                    from .app_switch import active_ref
+
+                    ref = active_ref(agent.backend.binding, result.removeprefix("Active window: "))
+                    if ref:
+                        result += f" ref={ref}. Use this ref in vision or window guards."
                 result += f" bounds (left,top,right,bottom)={bounds}"
                 if query.strip():
                     agent._wait(0.35)
@@ -325,6 +331,14 @@ def register(mcp, get_agent, arm, disarm, interaction=None):
                     open_save_dialog(agent, interaction, title, path)
                 result = save_dialog(agent, path)
                 info["ok"] = result.startswith("executed:")
+                if info["ok"] and title:
+                    result += " Saved file verified. Old window title or ref may have expired."
+                    if hasattr(agent.backend, "changed_title_hint"):
+                        try:
+                            result += agent.backend.changed_title_hint(title)
+                        except (OSError, RuntimeError, LookupError, ValueError):
+                            # A missing hint cannot invalidate a verified save.
+                            result += " Recheck the title only if more work remains."
                 return result
             finally:
                 if info.get("ok") or agent.backend.binding != previous:

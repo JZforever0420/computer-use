@@ -249,6 +249,14 @@ class Interaction:
                     raise ValueError(
                         'No input: missing keys. Specify one chord as keys=["ctrl","f"], not modifiers alone.'
                     )
+                if (
+                    action == "key"
+                    and not was_held
+                    and not modifiers
+                    and (warning := self.frames.review_escape(sequence or keys))
+                ):
+                    keep_frame = True
+                    return warning
                 if next_frame:
                     # A keyboard action has no coordinates to reinterpret.
                     # Reuse only a still valid focus-checked image in the named window.

@@ -65,6 +65,15 @@ class Agent:
 
     def _stop_reason(self) -> str | None:
         if self.stop_event.is_set():
+            source = getattr(self, "stop_source", None)
+            if source in (
+                "physical_input",
+                "pointer_motion",
+                "held_input",
+                "window_changed",
+                "interrupted",
+            ):
+                return "stopped by " + source.replace("_", " ")
             return "stopped by hotkey"
         if self.stop_file is not None and self.stop_file.exists():
             return "stop file present"

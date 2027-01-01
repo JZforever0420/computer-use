@@ -86,6 +86,8 @@ _mac_frames = None
 
 def _on_stop():
     if time.monotonic() < _armed_until:
+        if _interaction and _agent:
+            _agent.stop_source = "hotkey"
         _stop_event.set()
         _pointer_activity()
         if _interaction:
@@ -140,6 +142,8 @@ def _takeover():
         or _interaction.mouse.watching
         or (_agent and getattr(_agent.backend, "typing", False))
     ):
+        if _agent and not _stop_event.is_set():
+            _agent.stop_source = "physical_input"
         _stop_event.set()
 
 
@@ -342,6 +346,11 @@ def observe(
     window: str = "",
 ) -> str:
     if resume:
+        if _interaction and _agent:
+            _agent.stop_source = None
+            _interaction.frames.clear()
+            _agent.pointer_guard.clear()
+            _reset_snapshot(_agent)
         _stop_event.clear()
         if sys.platform == "darwin":
             _reset_snapshot(_get_agent())
@@ -965,6 +974,12 @@ def act(
                 return _mac_replan(agent, f"NOT EXECUTED: {exc}", window, refresh=False)
             _mac_frames.clear()
         if _interaction and actions[0].kind != "wait":
+            if (
+                actions[0].kind == "key"
+                and hasattr(_interaction.frames, "review_escape")
+                and (warning := _interaction.frames.review_escape(actions[0].keys))
+            ):
+                return warning
             # A failed lookup produced no input. Keep a valid frame for a visual alternative.
             expired_frame = getattr(_interaction.frames, "last_id", "")
             _interaction.frames.clear()

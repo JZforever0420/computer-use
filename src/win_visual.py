@@ -163,21 +163,46 @@ def straight_lines(image):
     gray = cv2.cvtColor(np.asarray(image), cv2.COLOR_RGB2GRAY)
     bg = int(np.median(gray[::16, ::16]))
     mask = (gray < min(210, bg - 36) if bg >= 128 else gray > max(48, bg + 36)).astype(np.uint8)
-    n, _, stats, _ = cv2.connectedComponentsWithStats(mask, connectivity=8)
+    n, components, stats, _ = cv2.connectedComponentsWithStats(mask, connectivity=8)
     if n > 4000:
         return ""
     strokes = [[], []]
-    for box in stats[1:]:
+    for component_id, box in enumerate(stats[1:], 1):
         x, y, a, b, count = map(int, box)
         vertical = b > a
         size, thickness = max(a, b), min(a, b)
         if (
             min(x, y, w - x - a, h - y - b) < 4
             or size < max(38, 0.072 * (h if vertical else w))
-            or thickness > min(14, size * 0.075)
-            or count < a * b * 0.72
+            or thickness > min(18, size * 0.16)
         ):
             continue
+        if count >= a*b*.72 and thickness > min(14, size*.075):
+            continue
+        if count < a * b * 0.72:
+            # Endpoint handles make an otherwise thin stroke look like a
+            # hollow rectangle. Verify a single solid band in its interior.
+            segment = components[y : y + b, x : x + a] == component_id
+            if vertical:
+                segment = segment.T
+            core = segment[:, thickness:-thickness]
+            coverage = core.mean(axis=1)
+            band = np.flatnonzero(coverage > 0.93)
+            if (
+                not len(band)
+                or len(band)>min(14,(size-thickness)*.075)
+                or band[-1] - band[0] + 1 != len(band)
+                or (coverage.sum() - coverage[band].sum()) > 0.3
+                or not band[0] <= thickness // 2 <= band[-1]
+            ):
+                continue
+            inset = thickness // 2
+            if vertical:
+                y, b = y + inset, b - 2 * inset
+                x,a = x+int(band[0]), len(band)
+            else:
+                x, a = x + inset, a - 2 * inset
+                y,b = y+int(band[0]),len(band)
         strokes[int(vertical)].append((x, y, a, b))
     for v, group in enumerate(strokes):
         if not 2 <= len(group) <= 8:
@@ -194,3 +219,61 @@ def straight_lines(image):
             f"Possible parallel strokes ({axis}, image pixels): {spans}. Check against the image."
         )
     return ""
+
+
+def hollow_handle(rgb):
+    """Detect a small outlined handle near a drag endpoint, in native pixels."""
+    gray = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY)
+    h, w = gray.shape
+    mode = cv2.THRESH_BINARY_INV if np.median(gray) >= 128 else cv2.THRESH_BINARY
+    _, mask = cv2.threshold(gray, 0, 255, mode | cv2.THRESH_OTSU)
+    contours, tree = cv2.findContours(mask, cv2.RETR_TREE, cv2.CHAIN_APPROX_SIMPLE)
+    if tree is None:
+        return False
+    for i, c in enumerate(contours):
+        if tree[0, i, 3] < 0:
+            continue
+        x, y, a, b = cv2.boundingRect(c)
+        if (
+            4 <= min(a, b)
+            and max(a, b) <= 22
+            and max(a, b) <= min(a, b) * 1.4
+            and abs(x + a // 2 - w // 2) <= 3
+            and abs(y + b // 2 - h // 2) <= 3
+            and cv2.contourArea(c) >= 0.55 * a * b
+            and np.ptp(gray[y : y + b, x : x + a]) >= 90
+        ):
+            return True
+    return False
+
+
+def surface_hint(image):
+    """Locate one large, solid inset panel, never snap actions to it."""
+    w, h = image.size
+    if min(w, h) < 180 or w * h > 3_000_000:
+        return ""
+    gray = cv2.cvtColor(np.asarray(image), cv2.COLOR_RGB2GRAY)
+    candidates = []
+    for mask in (gray >= 253, gray <= 3):
+        if np.count_nonzero(mask) < w * h * 0.07:
+            continue
+        n, _, stats, _ = cv2.connectedComponentsWithStats(mask.astype(np.uint8), connectivity=8)
+        if n > 3500:
+            return ""
+        for rect in stats[1:]:
+            x, y, a, b, count = map(int, rect)
+            if (
+                min(a, b) >= 84
+                and min(x, y, w - x - a, h - y - b) >= 4
+                and a * b >= w * h * 0.07
+                and count >= a * b * 0.96
+            ):
+                candidates.append((x, y, x + a - 1, y + b - 1))
+    if len(candidates) != 1:
+        return ""
+    x, y, r, b = candidates[0]
+    return f"One uniform inset panel, image pixels [{x},{y}] to [{r},{b}]. Verify its purpose."
+
+
+def visual_hints(image):
+    return " ".join(filter(None, (straight_lines(image), surface_hint(image))))

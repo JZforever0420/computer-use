@@ -23,6 +23,7 @@ class AgentConfig(BaseModel):
     max_steps: int = 50
     macos_pacing: bool = True
     windows_pacing: bool = True
+    windows_batch_feedback: Literal["auto", "full"] = "auto"
     output_dir: str = ".computer-use"
     stop_file: str = ".computer-use/STOP"
     use_visual_fallback: bool = True
